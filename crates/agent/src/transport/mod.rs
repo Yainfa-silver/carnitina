@@ -21,13 +21,14 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::{
-    capture::{open_source, CaptureBackend, CaptureError, FrameSource},
+    capture::{open_source_on, CaptureBackend, CaptureError, FrameSource},
+    clipboard::{platform_clipboard, ClipboardGuard, ClipboardMonitor, PlatformClipboard},
     config::{Config, VideoMode},
     consent::{ConsentPolicy, ConsentRequest, Decision},
     encode::{EncodePipeline, EncodedPacket, VideoCodec, VideoGate},
     input::{platform_injector, InputInjector},
     store,
-    win::{spawn_kill_hotkey, ControlIndicator},
+    win::{cursor_position, spawn_kill_hotkey, ControlIndicator},
 };
 
 type WsError = tokio_tungstenite::tungstenite::Error;
@@ -48,6 +49,10 @@ enum DirectEvent {
     Input(rd_proto::InputEvent),
     /// El cliente pide un fotograma autocontenido (clave / completo).
     RequestKeyframe,
+    /// El cliente envía texto para el portapapeles del host.
+    ClipboardText(String),
+    /// El cliente pide cambiar al monitor indicado.
+    SelectMonitor(u32),
     /// El canal directo se cerró o nunca llegó a establecerse: se vuelve al relay.
     Closed,
 }
@@ -86,19 +91,44 @@ struct ActiveSession {
     confirmed: bool,
     started: Instant,
     last_activity: Instant,
+    clipboard: ClipboardGuard<PlatformClipboard>,
+    clipboard_monitor: ClipboardMonitor,
+    last_cursor: Option<(u16, u16, bool)>,
+    /// Monitor elegido por el cliente (lo lee el hilo de captura).
+    monitor_select: Arc<std::sync::atomic::AtomicU32>,
     _indicator: Option<ControlIndicator>,
     direct: Option<DirectState>,
+}
+
+fn apply_remote_clipboard(sess: &mut ActiveSession, text: &str) {
+    match sess.clipboard.set_text(text) {
+        Ok(()) => {
+            if let Ok(seq) = sess.clipboard.sequence() {
+                sess.clipboard_monitor.mark_seen(seq);
+            }
+        }
+        Err(e) => tracing::debug!("portapapeles remoto no aplicado: {e}"),
+    }
 }
 
 fn direct_aad(session_id: &str) -> Vec<u8> {
     format!("{session_id}|direct").into_bytes()
 }
 
-/// Intenta establecer el canal directo (el agente marca, el cliente escucha QUIC).
-/// La tarea termina sola si falla o si se cierra el canal; siempre emite `Closed`.
+#[derive(Clone)]
+struct DirectTarget {
+    addr: SocketAddr,
+    /// Si está presente, el intento se encapsula en una asignación TURN TCP.
+    turn: Option<rd_net::turn::TurnConfig>,
+}
+
+/// Intenta establecer el canal directo probando los candidatos en orden (el
+/// agente marca, el cliente escucha QUIC o su asignación TURN). Solo tras
+/// verificar el `Confirm` cifrado se emite `Ready` y se cambia de ruta. La tarea
+/// termina sola si ninguno confirma o si se cierra el canal; siempre emite `Closed`.
 /// Devuelve el emisor de tramos en claro y el `JoinHandle` para poder abortarla.
 fn spawn_direct_agent(
-    addr: SocketAddr,
+    targets: Vec<DirectTarget>,
     keys: SessionKeys,
     aad: Vec<u8>,
     events: mpsc::UnboundedSender<DirectEvent>,
@@ -106,27 +136,66 @@ fn spawn_direct_agent(
     let (plain_tx, mut plain_rx) = mpsc::channel::<Vec<u8>>(2);
     let task = tokio::spawn(async move {
         let result: Result<(), String> = async {
-            let conn = tokio::time::timeout(Duration::from_secs(6), DirectConn::dial(addr))
-                .await
-                .map_err(|_| "tiempo de espera agotado".to_string())?
-                .map_err(|e| e.to_string())?;
-            let mut send = conn.open_send().await.map_err(|e| e.to_string())?;
-            let mut channel = SecureChannel::new(&keys, Role::Agent, &aad);
-            let confirm = channel
-                .seal(&ChannelFrame::Confirm.encode())
-                .map_err(|e| e.to_string())?;
-            // Enviar antes de aceptar el stream del par: un stream uni de QUIC no es
-            // visible para el otro extremo hasta que se escribe el primer byte.
-            send.send(&confirm).await.map_err(|e| e.to_string())?;
-            let mut recv = conn.accept_recv().await.map_err(|e| e.to_string())?;
-
-            // El primer mensaje del cliente debe ser su Confirm.
-            let first = recv.recv().await.map_err(|e| e.to_string())?;
-            let plain = channel.open(&first).map_err(|e| e.to_string())?;
-            match ChannelFrame::decode(&plain) {
-                Ok(ChannelFrame::Confirm) => {}
-                _ => return Err("el primer frame directo no es Confirm".into()),
+            let mut last_error = "sin candidatos directos".to_string();
+            let mut established = None;
+            for target in targets {
+                let addr = target.addr;
+                let keys = keys.clone();
+                let aad = aad.clone();
+                let dial = async {
+                    match target.turn.as_ref() {
+                        Some(cfg) => DirectConn::dial_turn(cfg, addr).await,
+                        None => DirectConn::dial(addr).await,
+                    }
+                };
+                let conn = match tokio::time::timeout(Duration::from_secs(6), dial).await {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(e)) => {
+                        last_error = format!("{addr}: {e}");
+                        tracing::debug!("candidato directo {addr} falló: {e}; se prueba el siguiente");
+                        continue;
+                    }
+                    Err(_) => {
+                        last_error = format!("{addr}: tiempo de espera agotado");
+                        tracing::debug!("candidato directo {addr}: tiempo agotado");
+                        continue;
+                    }
+                };
+                let confirm = async move {
+                    let mut send = conn.open_send().await.map_err(|e| e.to_string())?;
+                    let mut channel = SecureChannel::new(&keys, Role::Agent, &aad);
+                    let confirm = channel
+                        .seal(&ChannelFrame::Confirm.encode())
+                        .map_err(|e| e.to_string())?;
+                    // Enviar antes de aceptar el stream del par: un stream uni de
+                    // QUIC no es visible hasta que se escribe el primer byte.
+                    send.send(&confirm).await.map_err(|e| e.to_string())?;
+                    let mut recv = conn.accept_recv().await.map_err(|e| e.to_string())?;
+                    // El primer mensaje del cliente debe ser su Confirm.
+                    let first = recv.recv().await.map_err(|e| e.to_string())?;
+                    let plain = channel.open(&first).map_err(|e| e.to_string())?;
+                    match ChannelFrame::decode(&plain) {
+                        Ok(ChannelFrame::Confirm) => Ok((conn, send, recv, channel)),
+                        _ => Err("el primer frame directo no es Confirm".to_string()),
+                    }
+                };
+                match tokio::time::timeout(Duration::from_secs(3), confirm).await {
+                    Ok(Ok(tuple)) => {
+                        established = Some(tuple);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_error = format!("{addr}: {e}");
+                        tracing::debug!("candidato directo {addr} no confirmó: {e}");
+                    }
+                    Err(_) => {
+                        last_error = format!("{addr}: confirmación agotada");
+                        tracing::debug!("candidato directo {addr}: Confirm agotado");
+                    }
+                }
             }
+            let (_conn, mut send, mut recv, mut channel) =
+                established.ok_or(last_error)?;
             let _ = events.send(DirectEvent::Ready);
 
             loop {
@@ -152,7 +221,14 @@ fn spawn_direct_agent(
                                     .map_err(|e| e.to_string())?;
                                 send.send(&ct).await.map_err(|e| e.to_string())?;
                             }
+                            ChannelFrame::ClipboardText { text } => {
+                                let _ = events.send(DirectEvent::ClipboardText(text));
+                            }
+                            ChannelFrame::SelectMonitor { index } => {
+                                let _ = events.send(DirectEvent::SelectMonitor(index));
+                            }
                             ChannelFrame::Confirm | ChannelFrame::Pong(_) => {}
+                            ChannelFrame::Cursor { .. } | ChannelFrame::Monitors { .. } => {}
                             _ => return Err("frame inesperado en el canal directo".into()),
                         }
                     }
@@ -232,21 +308,21 @@ async fn next_io(active: &mut Option<ActiveSession>) -> AgentIo {
 
 fn banner_pairing(device_id: &str, code: &str, expires_in_secs: u64) {
     println!();
-    println!("===================== CONTROL REMOTO =====================");
-    println!("  ID de este equipo      : {device_id}");
-    println!("  Código de emparejamiento: {code}  (caduca en {expires_in_secs} s)");
-    println!("  Introduce ambos datos en el cliente para emparejar.");
-    println!("==========================================================");
+    println!("===================== ESCRITORIO REMOTO =====================");
+    println!("  Número de este equipo : {device_id}");
+    println!("  Código de acceso       : {code}  (caduca en {expires_in_secs} s)");
+    println!("  Escribe estos dos datos en el otro equipo para conectar por primera vez.");
+    println!("===========================================================");
 }
 
 /// Ejecuta el agente indefinidamente, reconectando si se pierde la conexión.
 pub async fn run_agent(ctx: AgentContext) {
     let (kill_tx, mut kill_rx) = mpsc::unbounded_channel::<()>();
     spawn_kill_hotkey(kill_tx.clone());
-    let _keep_kill_tx = kill_tx;
+    let _keep_kill_tx = kill_tx.clone();
 
     loop {
-        match run_connection(&ctx, &mut kill_rx).await {
+        match run_connection(&ctx, &mut kill_rx, &kill_tx).await {
             Ok(()) => tracing::info!("conexión cerrada; reconectando"),
             Err(e) => tracing::warn!("conexión con el servidor perdida: {e}"),
         }
@@ -257,6 +333,7 @@ pub async fn run_agent(ctx: AgentContext) {
 async fn run_connection(
     ctx: &AgentContext,
     kill_rx: &mut mpsc::UnboundedReceiver<()>,
+    kill_tx: &mpsc::UnboundedSender<()>,
 ) -> Result<(), String> {
     let identity = &ctx.identity;
     let data_dir: &Path = &ctx.data_dir;
@@ -311,7 +388,14 @@ async fn run_connection(
     code_timer.reset();
     let mut limits_timer = tokio::time::interval(Duration::from_secs(1));
     limits_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cursor_timer = tokio::time::interval(Duration::from_millis(50));
+    cursor_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut clipboard_timer = tokio::time::interval(Duration::from_millis(250));
+    clipboard_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // Configuración TURN del agente (si `RD_TURN_SERVER` está definido): se usa
+    // para los candidatos `relay` del cliente. Se resuelve una vez por conexión.
+    let agent_turn = rd_net::turn::TurnConfig::from_env().await;
     let mut active: Option<ActiveSession> = None;
 
     loop {
@@ -468,15 +552,19 @@ async fn run_connection(
                                     .seal(&ChannelFrame::Confirm.encode())
                                     .map_err(|e| e.to_string())?;
                                 send_binary(&mut write, confirm).await?;
-                                let pipeline = spawn_capture(
+                                let (pipeline, monitor_select) = spawn_capture(
                                     ctx.config.fps,
                                     ctx.config.jpeg_quality,
                                     granted.view,
                                     ctx.config.video_mode,
                                     ctx.config.video_bitrate_kbps,
                                 );
-                                let indicator = ControlIndicator::show(granted.control);
-                                println!("\n[RD] Sesión activa con «{client_name}» ({}). Pulsa Ctrl+Alt+F12 para desconectar.\n", granted.to_wire());
+                                let indicator = ControlIndicator::show(
+                                    granted.control,
+                                    &client_name,
+                                    kill_tx.clone(),
+                                );
+                                println!("\n[RD] «{client_name}» está conectado. Usa el botón «Terminar ahora» o Ctrl+Alt+F12 para cortar.\n");
                                 audit(audit_log, "session_started", json!({ "session_id": session_id, "granted": granted.to_wire() }));
                                 tracing::info!(%session_id, cliente = %client_name, "sesión iniciada");
                                 active = Some(ActiveSession {
@@ -489,6 +577,10 @@ async fn run_connection(
                                     confirmed: false,
                                     started: Instant::now(),
                                     last_activity: Instant::now(),
+                                    clipboard: platform_clipboard(granted),
+                                    clipboard_monitor: ClipboardMonitor::new(),
+                                    last_cursor: None,
+                                    monitor_select,
                                     _indicator: indicator,
                                     direct: None,
                                 });
@@ -500,38 +592,69 @@ async fn run_connection(
                                     active = None;
                                 }
                             }
-                            SignalMessage::DirectCandidate { session_id, candidate, client_ip } => {
-                                // Un solo intento a la vez; si falla se sigue por el relay.
+                            SignalMessage::DirectCandidate { session_id, candidates, client_ip } => {
+                                // Un solo intento a la vez; si ningún candidato confirma
+                                // se sigue por el relay. Se prueban en orden de preferencia.
                                 if let Some(sess) = active.as_mut() {
                                     if sess.session_id == session_id && sess.direct.is_none() {
-                                        match candidate.parse::<SocketAddr>() {
-                                            Ok(addr) => {
-                                                // Defensa en profundidad: aunque el servidor ya
-                                                // filtra, el agente solo conecta a IPs privadas
-                                                // de LAN, a la IP declarada del cliente o a
-                                                // loopback en desarrollo. Nunca a terceros.
-                                                let declared_client =
-                                                    client_ip.parse::<std::net::IpAddr>().ok();
-                                                if rd_net::direct::agent_accepts_candidate(
-                                                    addr,
-                                                    declared_client,
-                                                    insecure_dev(),
-                                                ) {
-                                                    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-                                                    let (plain_tx, task) = spawn_direct_agent(
+                                        let declared_client =
+                                            client_ip.parse::<std::net::IpAddr>().ok();
+                                        let mut targets: Vec<DirectTarget> = Vec::new();
+                                        for info in candidates {
+                                            let Ok(addr) = info.addr.parse::<SocketAddr>() else {
+                                                tracing::warn!("candidato directo no válido: {}", info.addr);
+                                                continue;
+                                            };
+                                            let accepted = match info.kind.as_str() {
+                                                "host" | "srflx" => {
+                                                    // Defensa en profundidad: aunque el servidor ya
+                                                    // filtra, el agente solo conecta a IPs privadas
+                                                    // de LAN, a la IP declarada del cliente o a
+                                                    // loopback en desarrollo. Nunca a terceros.
+                                                    rd_net::direct::agent_accepts_candidate(
                                                         addr,
-                                                        sess.keys.derive_subkeys("direct"),
-                                                        direct_aad(&sess.session_id),
-                                                        ev_tx,
-                                                    );
-                                                    audit(audit_log, "direct_attempt", json!({ "session_id": session_id, "candidate": addr.to_string(), "client_ip": client_ip }));
-                                                    sess.direct = Some(DirectState { plain_tx, events_rx: ev_rx, ready: false, task });
-                                                } else {
-                                                    audit(audit_log, "direct_candidate_rejected", json!({ "session_id": session_id, "candidate": addr.to_string(), "client_ip": client_ip }));
-                                                    tracing::warn!(candidate = %addr, %client_ip, "candidato directo rechazado por política");
+                                                        declared_client,
+                                                        insecure_dev(),
+                                                    )
                                                 }
+                                                "relay" => match agent_turn.as_ref() {
+                                                    Some(cfg) => rd_net::direct::agent_accepts_relay_candidate(
+                                                        addr,
+                                                        cfg.server.ip(),
+                                                    ),
+                                                    None => false,
+                                                },
+                                                _ => false,
+                                            };
+                                            if accepted {
+                                                let turn = if info.kind == "relay" {
+                                                    agent_turn.clone()
+                                                } else {
+                                                    None
+                                                };
+                                                targets.push(DirectTarget { addr, turn });
+                                            } else {
+                                                audit(audit_log, "direct_candidate_rejected", json!({ "session_id": session_id, "candidate": info.addr, "kind": info.kind, "client_ip": client_ip }));
+                                                tracing::warn!(candidate = %info.addr, kind = %info.kind, %client_ip, "candidato directo rechazado por política");
                                             }
-                                            Err(_) => tracing::warn!("candidato directo no válido: {candidate}"),
+                                        }
+                                        if !targets.is_empty() {
+                                            let log_candidates: Vec<serde_json::Value> = targets
+                                                .iter()
+                                                .map(|t| json!({
+                                                    "addr": t.addr.to_string(),
+                                                    "via": if t.turn.is_some() { "turn" } else { "udp" },
+                                                }))
+                                                .collect();
+                                            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                                            let (plain_tx, task) = spawn_direct_agent(
+                                                targets,
+                                                sess.keys.derive_subkeys("direct"),
+                                                direct_aad(&sess.session_id),
+                                                ev_tx,
+                                            );
+                                            audit(audit_log, "direct_attempt", json!({ "session_id": session_id, "candidates": log_candidates, "client_ip": client_ip }));
+                                            sess.direct = Some(DirectState { plain_tx, events_rx: ev_rx, ready: false, task });
                                         }
                                     }
                                 }
@@ -545,11 +668,13 @@ async fn run_connection(
                     Message::Binary(data) => {
                         let mut end_reason: Option<&str> = None;
                         let mut ping_reply: Option<u64> = None;
+                        let mut send_monitors = false;
                         if let Some(sess) = active.as_mut() {
                             match sess.channel.open(&data) {
                                 Ok(plain) => match ChannelFrame::decode(&plain) {
                                     Ok(ChannelFrame::Confirm) if !sess.confirmed => {
                                         sess.confirmed = true;
+                                        send_monitors = true;
                                     }
                                     Ok(ChannelFrame::Input(event)) if sess.confirmed => {
                                         sess.last_activity = Instant::now();
@@ -564,6 +689,15 @@ async fn run_connection(
                                         ping_reply = Some(id);
                                     }
                                     Ok(ChannelFrame::Pong(_)) if sess.confirmed => {}
+                                    Ok(ChannelFrame::ClipboardText { text }) if sess.confirmed => {
+                                        sess.last_activity = Instant::now();
+                                        apply_remote_clipboard(sess, &text);
+                                    }
+                                    Ok(ChannelFrame::SelectMonitor { index }) if sess.confirmed => {
+                                        sess.monitor_select.store(index, Ordering::SeqCst);
+                                        sess.last_activity = Instant::now();
+                                        tracing::info!(monitor = index, "monitor seleccionado por el cliente");
+                                    }
                                     Ok(_) => {
                                         end_reason = Some("frame_inesperado");
                                     }
@@ -580,6 +714,17 @@ async fn run_connection(
                             if let Some(sess) = active.as_mut() {
                                 if let Ok(ct) = sess.channel.seal(&ChannelFrame::Pong(id).encode()) {
                                     send_binary(&mut write, ct).await?;
+                                }
+                            }
+                        }
+                        if send_monitors {
+                            if let Some(sess) = active.as_mut() {
+                                let monitors = crate::capture::list_monitors();
+                                if !monitors.is_empty() {
+                                    let frame = ChannelFrame::Monitors { monitors };
+                                    if let Ok(ct) = sess.channel.seal(&frame.encode()) {
+                                        send_binary(&mut write, ct).await?;
+                                    }
                                 }
                             }
                         }
@@ -637,6 +782,7 @@ async fn run_connection(
                             if let Some(d) = sess.direct.as_mut() {
                                 d.ready = true;
                             }
+                            sess.last_cursor = None;
                             // El codificador remoto no tiene las referencias del flujo que
                             // iba por el relay: el primer paquete por el canal directo
                             // debe ser autocontenido (clave / completo).
@@ -660,6 +806,21 @@ async fn run_connection(
                             // siguiente paquete autocontenido y el gate ya espera uno.
                             sess.video_gate.mark_path_changed();
                             sess.pipeline.keyframe_request.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    AgentIo::Direct(DirectEvent::ClipboardText(text)) => {
+                        if let Some(sess) = active.as_mut() {
+                            sess.last_activity = Instant::now();
+                            apply_remote_clipboard(sess, &text);
+                        }
+                    }
+                    AgentIo::Direct(DirectEvent::SelectMonitor(index)) => {
+                        if let Some(sess) = active.as_mut() {
+                            sess.monitor_select.store(index, Ordering::SeqCst);
+                            sess.last_activity = Instant::now();
+                            sess.video_gate.mark_path_changed();
+                            sess.pipeline.keyframe_request.store(true, Ordering::SeqCst);
+                            tracing::info!(monitor = index, "monitor seleccionado por el cliente (directo)");
                         }
                     }
                     AgentIo::Direct(DirectEvent::Closed) => {
@@ -704,6 +865,54 @@ async fn run_connection(
             _ = code_timer.tick() => {
                 if active.is_none() {
                     send_signal(&mut write, &SignalMessage::CreatePairingCode).await?;
+                }
+            }
+
+            _ = cursor_timer.tick() => {
+                if let Some(pos) = cursor_position() {
+                    if let Some(sess) = active.as_mut() {
+                        if sess.confirmed && sess.last_cursor != Some(pos) {
+                            sess.last_cursor = Some(pos);
+                            let frame = ChannelFrame::Cursor {
+                                x: pos.0,
+                                y: pos.1,
+                                visible: pos.2,
+                            };
+                            let direct_ready = sess.direct.as_ref().map(|d| d.ready).unwrap_or(false);
+                            if direct_ready {
+                                if let Some(d) = sess.direct.as_ref() {
+                                    let _ = d.plain_tx.try_send(frame.encode());
+                                }
+                            } else if let Ok(ct) = sess.channel.seal(&frame.encode()) {
+                                send_binary(&mut write, ct).await?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            _ = clipboard_timer.tick() => {
+                if let Some(sess) = active.as_mut() {
+                    if sess.confirmed && sess.clipboard.is_allowed() {
+                        if let Ok(seq) = sess.clipboard.sequence() {
+                            if sess.clipboard_monitor.is_new(seq) {
+                                if let Ok(Some(text)) = sess.clipboard.get_text() {
+                                    if text.len() <= rd_proto::MAX_CLIPBOARD_BYTES {
+                                        let frame = ChannelFrame::ClipboardText { text };
+                                        let direct_ready =
+                                            sess.direct.as_ref().map(|d| d.ready).unwrap_or(false);
+                                        if direct_ready {
+                                            if let Some(d) = sess.direct.as_ref() {
+                                                let _ = d.plain_tx.try_send(frame.encode());
+                                            }
+                                        } else if let Ok(ct) = sess.channel.seal(&frame.encode()) {
+                                            send_binary(&mut write, ct).await?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -769,26 +978,36 @@ fn spawn_capture(
     view: bool,
     video_mode: VideoMode,
     bitrate_kbps: u32,
-) -> EncodePipeline {
+) -> (EncodePipeline, Arc<std::sync::atomic::AtomicU32>) {
     let pipeline = EncodePipeline::spawn(fps, jpeg_quality, video_mode, bitrate_kbps);
+    let monitor_select = Arc::new(std::sync::atomic::AtomicU32::new(0));
     if !view {
-        return pipeline;
+        return (pipeline, monitor_select);
     }
     let frames_tx = pipeline.frames_tx.clone();
     let fps = fps.clamp(1, 60);
     let backend = CaptureBackend::from_env();
+    let selector = monitor_select.clone();
     let spawned = std::thread::Builder::new()
         .name("rd-capture".into())
         .spawn(move || {
             let mut source: Option<Box<dyn FrameSource>> = None;
+            let mut current_monitor = u32::MAX;
             let period = Duration::from_millis(1000 / u64::from(fps));
             loop {
                 let start = Instant::now();
+                let target = selector.load(Ordering::SeqCst);
+                if source.is_some() && current_monitor != target {
+                    // Cambio de monitor: se descarta la fuente anterior y se abre
+                    // la nueva; su primer fotograma es completo.
+                    source = None;
+                }
                 if source.is_none() {
-                    match open_source(backend) {
+                    current_monitor = target;
+                    match open_source_on(backend, target as usize) {
                         Ok(s) => source = Some(s),
                         Err(e) => {
-                            tracing::error!("captura no disponible: {e}");
+                            tracing::error!(monitor = target, "captura no disponible: {e}");
                             std::thread::sleep(Duration::from_millis(500));
                             continue;
                         }
@@ -834,7 +1053,7 @@ fn spawn_capture(
     if let Err(e) = spawned {
         tracing::error!("no se pudo lanzar el hilo de captura: {e}");
     }
-    pipeline
+    (pipeline, monitor_select)
 }
 
 #[cfg(test)]
@@ -918,7 +1137,7 @@ mod tests {
         let keys = test_session_keys();
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let (_plain_tx, task) = spawn_direct_agent(
-            addr,
+            vec![DirectTarget { addr, turn: None }],
             keys.derive_subkeys("direct"),
             direct_aad("sesion-falsa"),
             ev_tx,
@@ -962,6 +1181,77 @@ mod tests {
         let _ = task.await;
     }
 
+    /// Fase 5 (E.1): si el primer candidato no completa el `Confirm`, el agente
+    /// sigue con el siguiente y solo emite `Ready` tras verificar el Confirm.
+    #[tokio::test]
+    async fn candidato_que_no_confirma_pasa_al_siguiente() {
+        use rd_net::direct::Listener;
+        let localhost: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let first = Listener::bind_on(localhost).unwrap();
+        let second = Listener::bind_on(localhost).unwrap();
+        let addr1 = SocketAddr::new(localhost, first.port());
+        let addr2 = SocketAddr::new(localhost, second.port());
+        let keys = test_session_keys();
+        let aad = direct_aad("multi-candidato");
+
+        let fake1 = tokio::spawn(async move {
+            let conn = tokio::time::timeout(Duration::from_secs(5), first.accept())
+                .await
+                .expect("el agente no probó el primer candidato")
+                .unwrap();
+            let mut recv = conn.accept_recv().await.unwrap();
+            let _ = recv.recv().await.unwrap();
+            let mut send = conn.open_send().await.unwrap();
+            let _ = send.send(&[0x55; 48]).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let client_keys = keys.derive_subkeys("direct");
+        let client_aad = aad.clone();
+        let second_task = tokio::spawn(async move {
+            let conn = tokio::time::timeout(Duration::from_secs(8), second.accept())
+                .await
+                .expect("el agente no probó el segundo candidato tras fallar el primero")
+                .unwrap();
+            let mut send = conn.open_send().await.unwrap();
+            let mut channel = SecureChannel::new(&client_keys, Role::Client, &client_aad);
+            let confirm = channel.seal(&ChannelFrame::Confirm.encode()).unwrap();
+            send.send(&confirm).await.unwrap();
+            let mut recv = conn.accept_recv().await.unwrap();
+            let first_msg = recv.recv().await.unwrap();
+            let plain = channel.open(&first_msg).unwrap();
+            assert_eq!(ChannelFrame::decode(&plain).unwrap(), ChannelFrame::Confirm);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (plain_tx, task) = spawn_direct_agent(
+            vec![
+                DirectTarget { addr: addr1, turn: None },
+                DirectTarget { addr: addr2, turn: None },
+            ],
+            keys.derive_subkeys("direct"),
+            aad,
+            ev_tx,
+        );
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match ev_rx.recv().await {
+                    Some(DirectEvent::Ready) => return true,
+                    Some(DirectEvent::Closed) | None => return false,
+                    Some(_) => continue,
+                }
+            }
+        })
+        .await
+        .expect("sin Ready ni Closed a tiempo");
+        assert!(ready, "solo se cambia de ruta tras verificar el Confirm del segundo candidato");
+        drop(plain_tx);
+        task.abort();
+        let _ = fake1.await;
+        let _ = second_task.await;
+    }
+
     /// C.3: al soltar `DirectState` (fin de sesión), su `Drop` aborta la tarea del
     /// canal directo y la conexión QUIC se cierra de inmediato, sin esperar timeouts.
     #[tokio::test]
@@ -972,7 +1262,7 @@ mod tests {
         let keys = test_session_keys();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (plain_tx, task) = spawn_direct_agent(
-            addr,
+            vec![DirectTarget { addr, turn: None }],
             keys.derive_subkeys("direct"),
             direct_aad("sesion-cierre"),
             ev_tx,

@@ -10,6 +10,7 @@
 //! Estado en memoria: pensado para un único proceso.
 
 pub mod rate;
+pub mod store;
 pub mod tls;
 
 use std::{
@@ -37,13 +38,14 @@ use rd_crypto::{
     device_id_from_public_key, is_valid_key_hex, random_code, random_hex, verify_hex,
 };
 use rd_proto::{
-    register_payload, session_ready_payload, session_request_payload, Permissions, SignalMessage,
-    PROTOCOL_VERSION,
+    register_payload, session_ready_payload, session_request_payload, DirectCandidateInfo,
+    Permissions, SignalMessage, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use rate::TokenBucket;
+use store::ServerStore;
 
 /// Tamaño máximo de un mensaje WebSocket (un fotograma JPEG cifrado cabe de sobra).
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -116,7 +118,11 @@ struct Inner {
     conns_per_ip: HashMap<IpAddr, u32>,
     pair_buckets: HashMap<IpAddr, TokenBucket>,
     pair_failures: HashMap<IpAddr, u32>,
+    /// IPs de servidores TURN configurados: únicas direcciones `relay` admitidas.
+    relay_ips: Vec<IpAddr>,
     audit: Option<Arc<AuditLog>>,
+    /// Base SQLite opcional: emparejamientos y espejo de auditoría persistentes.
+    store: Option<Arc<ServerStore>>,
 }
 
 fn sanitize_name(name: &str) -> String {
@@ -157,11 +163,42 @@ fn direct_candidate_allowed(candidate: IpAddr, observed_ip: IpAddr) -> bool {
     rd_net::direct::is_private_candidate(candidate)
 }
 
+/// Número máximo de candidatos directos por oferta (evita trabajo y reenvío
+/// amplificados por un cliente malicioso).
+pub const MAX_DIRECT_CANDIDATES: usize = 8;
+
+fn direct_candidate_info_allowed(
+    info: &DirectCandidateInfo,
+    observed_ip: IpAddr,
+    relay_ips: &[IpAddr],
+) -> bool {
+    let Ok(addr) = info.addr.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    if addr.port() == 0 {
+        return false;
+    }
+    match info.kind.as_str() {
+        "host" | "srflx" => direct_candidate_allowed(addr.ip(), observed_ip),
+        "relay" => relay_ips.contains(&addr.ip())
+            && !addr.ip().is_unspecified()
+            && !addr.ip().is_multicast(),
+        _ => false,
+    }
+}
+
 impl Inner {
     fn audit(&self, kind: &str, data: Value) {
         if let Some(log) = &self.audit {
-            if let Err(e) = log.append(kind, data) {
-                tracing::error!("no se pudo escribir en la auditoría: {e}");
+            match log.append_record(kind, data) {
+                Ok(record) => {
+                    if let Some(store) = &self.store {
+                        if let Err(e) = store.record_audit(&record) {
+                            tracing::error!("no se pudo replicar la auditoría en SQLite: {e}");
+                        }
+                    }
+                }
+                Err(e) => tracing::error!("no se pudo escribir en la auditoría: {e}"),
             }
         }
     }
@@ -169,8 +206,15 @@ impl Inner {
     fn alert(&self, reason: &str, data: Value) {
         tracing::error!(%reason, "ALERTA DE SEGURIDAD");
         if let Some(log) = &self.audit {
-            if let Err(e) = log.alert(reason, data) {
-                tracing::error!("no se pudo escribir la alerta: {e}");
+            match log.alert_record(reason, data) {
+                Ok(record) => {
+                    if let Some(store) = &self.store {
+                        if let Err(e) = store.record_audit(&record) {
+                            tracing::error!("no se pudo replicar la alerta en SQLite: {e}");
+                        }
+                    }
+                }
+                Err(e) => tracing::error!("no se pudo escribir la alerta: {e}"),
             }
         }
     }
@@ -428,6 +472,16 @@ impl Inner {
             json!({ "device_id": p.device_id, "client_key": short(&p.client_public_key), "client_name": p.client_name }),
         );
         if accept {
+            if let Some(store) = &self.store {
+                if let Err(e) = store.record_pairing(
+                    &p.device_id,
+                    &agent_public_key,
+                    &p.client_public_key,
+                    &p.client_name,
+                ) {
+                    tracing::error!("no se pudo persistir el emparejamiento: {e}");
+                }
+            }
             self.send(
                 p.client,
                 &SignalMessage::PairOutcome {
@@ -498,6 +552,26 @@ impl Inner {
                 },
             );
             return;
+        }
+        if let Some(store) = &self.store {
+            if !store.is_paired(&device_id, &client_public_key) {
+                self.audit(
+                    "session_unauthorized",
+                    json!({
+                        "device_id": device_id,
+                        "client_key": short(&client_public_key),
+                        "reason": "cliente_no_emparejado_en_servidor",
+                    }),
+                );
+                self.send(
+                    conn_id,
+                    &SignalMessage::SessionRejected {
+                        session_id: String::new(),
+                        reason: "no_autorizado".into(),
+                    },
+                );
+                return;
+            }
         }
         let Some(&agent_conn) = self.agents.get(&device_id) else {
             self.send(
@@ -651,16 +725,23 @@ impl Inner {
         );
     }
 
-    /// El servidor reenvía al agente el candidato directo (`ip:puerto` UDP)
-    /// ofrecido por el cliente para una sesión activa.
+    /// El servidor valida y reenvía al agente los candidatos directos ofrecidos
+    /// por el cliente de una sesión activa (host/srflx/relay).
     ///
-    /// - Solo se acepta del cliente de la sesión activa.
-    /// - El candidato debe ser la IP observada del cliente, una IP privada de red
-    ///   local (caso NAT) o loopback si coincide con la observada (desarrollo).
-    ///   Una IP pública ajena se rechaza con `invalid_candidate`.
-    /// - Se añade al agente la IP observada del cliente para que él aplique su
-    ///   propia política (`rd_net::direct::agent_accepts_candidate`).
-    fn on_direct_offer(&mut self, conn_id: u64, session_id: String, candidate: String) {
+    /// - Solo se acepta del cliente de la sesión activa y como máximo
+    ///   `MAX_DIRECT_CANDIDATES`.
+    /// - `host`/`srflx`: la IP debe ser la observada, una privada de LAN o
+    ///   loopback observado (desarrollo); una pública ajena se rechaza.
+    /// - `relay`: solo se admite si la IP es de un servidor TURN configurado.
+    /// - Se rechazan los candidatos no permitidos individualmente; si no queda
+    ///   ninguno se responde `invalid_candidate`. Se añade al agente la IP
+    ///   observada del cliente para que aplique su política.
+    fn on_direct_offer(
+        &mut self,
+        conn_id: u64,
+        session_id: String,
+        candidates: Vec<DirectCandidateInfo>,
+    ) {
         let Some(s) = self.sessions.get(&session_id) else {
             return;
         };
@@ -676,22 +757,33 @@ impl Inner {
             self.error(conn_id, "invalid_candidate", "candidato directo no válido");
             return;
         };
-        let parsed = candidate.parse::<std::net::SocketAddr>();
-        let Ok(addr) = parsed else {
+        if candidates.is_empty() || candidates.len() > MAX_DIRECT_CANDIDATES {
             self.error(conn_id, "invalid_candidate", "candidato directo no válido");
             return;
-        };
-        if addr.port() == 0 || !direct_candidate_allowed(addr.ip(), observed_ip) {
+        }
+        let mut allowed = Vec::new();
+        let mut rejected = Vec::new();
+        for info in candidates {
+            if direct_candidate_info_allowed(&info, observed_ip, &self.relay_ips) {
+                if !allowed.contains(&info) {
+                    allowed.push(info);
+                }
+            } else {
+                rejected.push(info);
+            }
+        }
+        if !rejected.is_empty() {
             self.audit(
                 "direct_offer_rejected",
                 json!({
                     "session_id": session_id,
                     "ip": observed_ip.to_string(),
-                    "candidate_ip": addr.ip().to_string(),
-                    "port": addr.port(),
+                    "rejected": rejected.iter().map(|c| json!({ "kind": c.kind, "addr": c.addr })).collect::<Vec<_>>(),
                     "reason": "candidate_no_permitido",
                 }),
             );
+        }
+        if allowed.is_empty() {
             self.error(conn_id, "invalid_candidate", "candidato directo no permitido");
             return;
         }
@@ -699,7 +791,7 @@ impl Inner {
             agent_conn,
             &SignalMessage::DirectCandidate {
                 session_id,
-                candidate: addr.to_string(),
+                candidates: allowed,
                 client_ip: observed_ip.to_string(),
             },
         );
@@ -818,6 +910,8 @@ impl Inner {
 pub struct AppState {
     inner: Arc<Mutex<Inner>>,
     next_conn: Arc<AtomicU64>,
+    heartbeat_interval: Duration,
+    heartbeat_timeout: Duration,
 }
 
 impl Default for AppState {
@@ -831,7 +925,17 @@ impl AppState {
         Self {
             inner: Arc::new(Mutex::new(Inner::default())),
             next_conn: Arc::new(AtomicU64::new(1)),
+            heartbeat_interval: Duration::from_secs(15),
+            heartbeat_timeout: Duration::from_secs(45),
         }
+    }
+
+    /// Configura el Ping WebSocket periódico del relay y el tiempo máximo sin
+    /// actividad/Pong antes de cerrar una conexión medio abierta (P5).
+    pub fn with_heartbeat(mut self, interval: Duration, timeout: Duration) -> Self {
+        self.heartbeat_interval = interval;
+        self.heartbeat_timeout = timeout;
+        self
     }
 
     /// Estado con registro de auditoría persistente.
@@ -839,6 +943,18 @@ impl AppState {
         let state = Self::new();
         state.lock().audit = Some(audit);
         state
+    }
+
+    /// Configura las IPs de servidores TURN cuyos candidatos `relay` se admiten.
+    pub fn with_relay_ips(self, relay_ips: Vec<IpAddr>) -> Self {
+        self.lock().relay_ips = relay_ips;
+        self
+    }
+
+    /// Activa la persistencia SQLite: emparejamientos y espejo de auditoría.
+    pub fn with_store(self, store: Arc<ServerStore>) -> Self {
+        self.lock().store = Some(store);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -980,8 +1096,8 @@ impl AppState {
             SignalMessage::EndSession { session_id } => inner.on_end_session(conn_id, session_id),
             SignalMessage::DirectOffer {
                 session_id,
-                candidate,
-            } => inner.on_direct_offer(conn_id, session_id, candidate),
+                candidates,
+            } => inner.on_direct_offer(conn_id, session_id, candidates),
             _ => inner.error(conn_id, "unexpected_message", "mensaje no permitido"),
         }
     }
@@ -1080,6 +1196,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, ip: IpAddr, _guar
     let mut violations: u32 = 0;
     let deadline = tokio::time::sleep(UNAUTHENTICATED_TIMEOUT);
     tokio::pin!(deadline);
+    let mut last_seen = Instant::now();
+    let hb_interval = state.heartbeat_interval.max(Duration::from_millis(10));
+    let hb_timeout = state.heartbeat_timeout.max(hb_interval);
+    let mut heartbeat = tokio::time::interval(hb_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let authenticated = state.is_authenticated(conn_id);
@@ -1087,6 +1208,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, ip: IpAddr, _guar
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_seen = Instant::now();
                         if !text_bucket.take() {
                             violations += 1;
                             state.reply_error(conn_id, "rate_limited", "demasiados mensajes");
@@ -1097,6 +1219,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, ip: IpAddr, _guar
                         state.on_text(conn_id, &text);
                     }
                     Some(Ok(Message::Binary(data))) => {
+                        last_seen = Instant::now();
                         if !binary_bucket.take() {
                             violations += 1;
                             if violations > MAX_RATE_VIOLATIONS { break; }
@@ -1105,8 +1228,16 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, ip: IpAddr, _guar
                         violations = 0;
                         state.on_binary(conn_id, &data);
                     }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_seen = Instant::now();
+                        // Si tungstenite no respondió ya, contestar el Ping evita
+                        // que un cliente legítimo pierda la conexión por el heartbeat.
+                        if socket.send(Message::Pong(payload)).await.is_err() { break; }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_seen = Instant::now();
+                    }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
                 }
             }
             outgoing = rx.recv() => {
@@ -1126,6 +1257,18 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, ip: IpAddr, _guar
             _ = &mut deadline, if !authenticated => {
                 state.lock().audit("unauthenticated_timeout", json!({ "ip": ip.to_string() }));
                 break;
+            }
+            _ = heartbeat.tick() => {
+                if last_seen.elapsed() > hb_timeout {
+                    state.lock().audit(
+                        "conn_timeout",
+                        json!({ "conn_id": conn_id, "ip": ip.to_string() }),
+                    );
+                    break;
+                }
+                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                    break;
+                }
             }
         }
     }
@@ -1191,6 +1334,64 @@ mod tests {
         assert!(!direct_candidate_allowed(
             "169.254.1.1".parse().unwrap(),
             observed_public
+        ));
+    }
+
+    #[test]
+    fn politica_de_candidatos_por_tipo_y_relay_configurado() {
+        let observed: IpAddr = "203.0.113.10".parse().unwrap();
+        let relay_ips = vec!["198.51.100.7".parse::<IpAddr>().unwrap()];
+        assert!(direct_candidate_info_allowed(
+            &DirectCandidateInfo::host("192.168.1.5:4000"),
+            observed,
+            &relay_ips
+        ));
+        assert!(direct_candidate_info_allowed(
+            &DirectCandidateInfo::srflx("203.0.113.10:4000"),
+            observed,
+            &relay_ips
+        ));
+        assert!(!direct_candidate_info_allowed(
+            &DirectCandidateInfo::srflx("203.0.113.11:4000"),
+            observed,
+            &relay_ips
+        ));
+        // Relay: solo la IP del TURN configurado, y nunca sin configurar.
+        assert!(direct_candidate_info_allowed(
+            &DirectCandidateInfo::relay("198.51.100.7:3478"),
+            observed,
+            &relay_ips
+        ));
+        assert!(direct_candidate_info_allowed(
+            &DirectCandidateInfo::relay("198.51.100.7:40000"),
+            observed,
+            &relay_ips
+        ));
+        assert!(!direct_candidate_info_allowed(
+            &DirectCandidateInfo::relay("198.51.100.8:3478"),
+            observed,
+            &relay_ips
+        ));
+        assert!(!direct_candidate_info_allowed(
+            &DirectCandidateInfo::relay("198.51.100.7:3478"),
+            observed,
+            &[]
+        ));
+        // Tipo desconocido, puerto 0 o dirección inválida.
+        assert!(!direct_candidate_info_allowed(
+            &DirectCandidateInfo { kind: "otro".into(), addr: "203.0.113.10:4000".into() },
+            observed,
+            &relay_ips
+        ));
+        assert!(!direct_candidate_info_allowed(
+            &DirectCandidateInfo::host("192.168.1.5:0"),
+            observed,
+            &relay_ips
+        ));
+        assert!(!direct_candidate_info_allowed(
+            &DirectCandidateInfo::host("no-es-direccion"),
+            observed,
+            &relay_ips
         ));
     }
 

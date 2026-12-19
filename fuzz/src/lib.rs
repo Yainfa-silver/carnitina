@@ -194,12 +194,12 @@ pub fn seed_corpus(target: &str) -> Vec<Vec<u8>> {
             .unwrap(),
             serde_json::to_vec(&SignalMessage::DirectOffer {
                 session_id: "ses".into(),
-                candidate: "192.168.1.50:40000".into(),
+                candidates: vec![rd_proto::DirectCandidateInfo::host("192.168.1.50:40000")],
             })
             .unwrap(),
             serde_json::to_vec(&SignalMessage::DirectCandidate {
                 session_id: "ses".into(),
-                candidate: "192.168.1.50:40000".into(),
+                candidates: vec![rd_proto::DirectCandidateInfo::host("192.168.1.50:40000")],
                 client_ip: "203.0.113.10".into(),
             })
             .unwrap(),

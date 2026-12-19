@@ -10,6 +10,7 @@ Aplicación de control remoto de escritorio con foco en latencia baja y segurida
 - Bloque B (rendimiento de vídeo: sin copias, hilos, parches JPEG): [docs/BLOQUE_B.md](docs/BLOQUE_B.md)
 - Bloque C (seguridad del canal directo): [docs/BLOQUE_C.md](docs/BLOQUE_C.md)
 - Bloque D (calidad y verificación: fuzzing, auditoría de dependencias, CI, unsafe): [docs/BLOQUE_D.md](docs/BLOQUE_D.md)
+- Fase 5 (producto y conectividad, estado real): [docs/FASE5.md](docs/FASE5.md)
 - Checklist de prueba manual en dos equipos: [docs/PRUEBA_MANUAL.md](docs/PRUEBA_MANUAL.md)
 - Modelo de amenazas: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 - Publicación firmada: [docs/RELEASE.md](docs/RELEASE.md)
@@ -90,10 +91,35 @@ cargo run --release -p rd-client
 Introduce ID y código, pulsa **Emparejar** y acepta en el host. Después pulsa **Conectar**
 (marca «Solo ver» si no quieres dar control) y acepta en el host la vista y, si procede, el control.
 
-Durante la sesión, la barra inferior muestra `Canal: Directo (P2P)` si cliente y agente están en
-la misma red y el canal QUIC directo funciona, o `Canal: Relay (servidor)` si van por el servidor,
-junto con el RTT medido (Ping/Pong). Windows puede pedir permiso de firewall para el puerto UDP
-efímero del cliente que ofrece el canal directo. Si estás en otra red (NAT), se usa el relay.
+Durante la sesión, la barra inferior muestra `Canal: Directo (P2P)` si el canal QUIC directo
+funciona (candidatos `host`/`srflx` por UDP, o `relay` por TURN sobre TCP), o `Canal: Relay
+(servidor)`, junto con el RTT medido (Ping/Pong). Windows puede pedir permiso de firewall para el
+puerto UDP efímero del cliente que ofrece el canal directo. Para NAT/internet configura
+`RD_STUN_SERVER` (cliente, STUN por UDP) y/o `RD_TURN_SERVER`/`RD_TURN_USER`/`RD_TURN_PASS` en
+cliente, agente y servidor (TURN sobre TCP, por defecto puerto 443; el servidor solo admite
+candidatos `relay` cuya IP coincida con `RD_TURN_SERVER`). El agente prueba los candidatos en
+orden y solo cambia de ruta tras verificar el `Confirm` cifrado; si todos fallan, sigue el relay
+WSS del servidor. En la sesión se puede pedir también permiso de portapapeles (solo texto) y hay
+un selector de monitor si el host tiene varios.
+
+### Servicio de Windows (manual, requiere administrador)
+
+El agente puede ejecutarse como servicio (`rd-agent service`), que lanza
+`rd-agent session-helper` en la sesión interactiva activa con el token del usuario.
+Esta fase **no instala el servicio automáticamente**. Desde una consola de
+administrador, con el binario en una ruta fija:
+
+```powershell
+sc.exe create RdAgent binPath= "\"C:\ruta\rd-agent.exe\" service" start= auto
+sc.exe start RdAgent
+sc.exe stop RdAgent
+sc.exe delete RdAgent
+```
+
+El helper hereda el entorno del usuario de la sesión (`RD_SERVER_URL`, `RD_TLS_CA`,
+`RD_DATA_DIR`, etc. deben definirse como variables de entorno del sistema o del
+usuario). El servicio solo controla el proceso del helper; no captura ni inyecta
+entrada por sí mismo.
 
 ### Atajo de corte
 
@@ -116,6 +142,10 @@ cargo run -p rd-agent -- identity             # muestra el ID de este equipo
 | `RD_TLS_CERT`, `RD_TLS_KEY` | servidor | obligatorias salvo `RD_INSECURE_DEV=1` |
 | `RD_BIND` | servidor | `127.0.0.1:8443` |
 | `RD_AUDIT_LOG` | servidor | `server-audit.jsonl` |
+| `RD_DB_PATH` | servidor | `server-state.db` (SQLite: emparejamientos y espejo de auditoría) |
+| `RD_STUN_SERVER` | cliente | (desactivado; `host[:puerto]`, puerto 3478) |
+| `RD_TURN_SERVER` | cliente, agente y servidor | (desactivado; `host[:puerto]`, puerto 443 TCP; el servidor solo autoriza candidatos relay de esta IP) |
+| `RD_TURN_USER`, `RD_TURN_PASS` | cliente y agente | vacíos (credenciales TURN de larga duración) |
 | `RD_SERVER_URL` | agente / cliente | `wss://localhost:8443/ws` |
 | `RD_TLS_CA` | agente / cliente | (raíces públicas) |
 | `RD_INSECURE_DEV` | todos | `0`. `1` permite `ws://` (solo desarrollo local) |

@@ -1,0 +1,16 @@
+# Texto normalizado a LF en el índice y en la copia de trabajo.
+* text=auto eol=lf
+
+# Binarios: sin conversión de finales de línea ni diff textual.
+*.bin binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.pdb binary
+fuzz/corpus/** binary
+fuzz/native-corpus/** binary
+fuzz/artifacts/** binary
+fuzz/native-artifacts/** binary

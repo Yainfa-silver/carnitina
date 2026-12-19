@@ -104,6 +104,30 @@ fn apply_transport(config: &mut quinn::TransportConfig) {
     config.keep_alive_interval(Some(KEEP_ALIVE));
 }
 
+fn server_quic_config() -> Result<quinn::ServerConfig, DirectError> {
+    let certified = rcgen::generate_simple_self_signed(vec!["rd-direct".to_string()])
+        .map_err(|e| DirectError::Config(e.to_string()))?;
+    let cert_der = certified.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.key_pair.serialize_der(),
+    ));
+    #[allow(deprecated)]
+    let mut crypto = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| DirectError::Config(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key)
+        .map_err(|e| DirectError::Config(e.to_string()))?;
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(
+        QuicServerConfig::try_from(crypto).map_err(|e| DirectError::Config(e.to_string()))?,
+    ));
+    if let Some(transport) = Arc::get_mut(&mut config.transport) {
+        apply_transport(transport);
+    }
+    Ok(config)
+}
+
 /// Extremo de escucha QUIC que ofrece el cliente (viewer) para la conexión directa.
 pub struct Listener {
     endpoint: quinn::Endpoint,
@@ -113,28 +137,69 @@ impl Listener {
     /// Liga el listener QUIC a una única interfaz (`ip:0`), nunca a `0.0.0.0`.
     /// El cliente ofrece después `SocketAddr::new(ip, port)` al agente.
     pub fn bind_on(ip: IpAddr) -> Result<Self, DirectError> {
-        let certified = rcgen::generate_simple_self_signed(vec!["rd-direct".to_string()])
-            .map_err(|e| DirectError::Config(e.to_string()))?;
-        let cert_der = certified.cert.der().clone();
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certified.key_pair.serialize_der(),
-        ));
-        #[allow(deprecated)]
-        let mut crypto = rustls::ServerConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| DirectError::Config(e.to_string()))?
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key)
-            .map_err(|e| DirectError::Config(e.to_string()))?;
-        crypto.alpn_protocols = vec![ALPN.to_vec()];
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-            QuicServerConfig::try_from(crypto).map_err(|e| DirectError::Config(e.to_string()))?,
-        ));
-        if let Some(transport) = Arc::get_mut(&mut config.transport) {
-            apply_transport(transport);
-        }
-        let endpoint = quinn::Endpoint::server(config, SocketAddr::new(ip, 0))?;
+        let sock = std::net::UdpSocket::bind(SocketAddr::new(ip, 0))?;
+        sock.set_nonblocking(true)?;
+        Self::bind_socket(sock)
+    }
+
+    /// Construye el listener sobre un socket UDP ya ligado (por ejemplo el que
+    /// acaba de hacer el Binding STUN, para que el puerto reflexivo sea el real).
+    pub fn bind_socket(sock: std::net::UdpSocket) -> Result<Self, DirectError> {
+        let config = server_quic_config()?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| DirectError::Config("no hay runtime async para quinn".into()))?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(config),
+            sock,
+            runtime,
+        )?;
         Ok(Self { endpoint })
+    }
+
+    /// Listener cuyo transporte va dentro de una asignación TURN sobre TCP.
+    pub async fn bind_turn(config: &crate::turn::TurnConfig) -> Result<Self, DirectError> {
+        let socket = crate::turn::connect(config)
+            .await
+            .map_err(|e| DirectError::Config(format!("TURN: {e}")))?;
+        let server_config = server_quic_config()?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| DirectError::Config("no hay runtime async para quinn".into()))?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            runtime,
+        )?;
+        Ok(Self { endpoint })
+    }
+
+    /// Liga un socket UDP, consulta un servidor STUN opcional sobre ese mismo
+    /// socket y construye el listener QUIC. Devuelve el listener y la dirección
+    /// reflexiva observada (solo si STUN respondió).
+    pub async fn bind_with_stun(
+        ip: IpAddr,
+        stun_server: Option<SocketAddr>,
+        timeout: Duration,
+    ) -> Result<(Self, Option<SocketAddr>), DirectError> {
+        let sock = std::net::UdpSocket::bind(SocketAddr::new(ip, 0))?;
+        sock.set_nonblocking(true)?;
+        let (sock, mapped) = if let Some(server) = stun_server {
+            let tokio_sock = tokio::net::UdpSocket::from_std(sock)?;
+            let mapped = crate::ice::stun_binding(&tokio_sock, server, timeout)
+                .await
+                .ok();
+            let sock = tokio_sock.into_std()?;
+            (sock, mapped)
+        } else {
+            (sock, None)
+        };
+        let listener = Self::bind_socket(sock)?;
+        Ok((listener, mapped))
+    }
+
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.endpoint.local_addr().ok()
     }
 
     pub fn port(&self) -> u16 {
@@ -174,25 +239,60 @@ pub struct DirectConn {
     endpoint: Option<quinn::Endpoint>,
 }
 
+fn client_quic_config() -> Result<quinn::ClientConfig, DirectError> {
+    let provider = provider();
+    #[allow(deprecated)]
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| DirectError::Config(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(crypto).map_err(|e| DirectError::Config(e.to_string()))?,
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    apply_transport(&mut transport);
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
 impl DirectConn {
     /// El agente se conecta al candidato `ip:puerto` del cliente.
     pub async fn dial(addr: SocketAddr) -> Result<Self, DirectError> {
-        let provider = provider();
-        #[allow(deprecated)]
-        let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| DirectError::Config(e.to_string()))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
-            .with_no_client_auth();
-        crypto.alpn_protocols = vec![ALPN.to_vec()];
-        let mut config = quinn::ClientConfig::new(Arc::new(
-            QuicClientConfig::try_from(crypto).map_err(|e| DirectError::Config(e.to_string()))?,
-        ));
-        let mut transport = quinn::TransportConfig::default();
-        apply_transport(&mut transport);
-        config.transport_config(Arc::new(transport));
+        let config = client_quic_config()?;
         let endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let connecting = endpoint
+            .connect_with(config, addr, "rd-direct")
+            .map_err(|e| DirectError::Connect(e.to_string()))?;
+        let conn = connecting
+            .await
+            .map_err(|e| DirectError::Connect(e.to_string()))?;
+        Ok(Self {
+            conn,
+            endpoint: Some(endpoint),
+        })
+    }
+
+    /// El agente marca al candidato relayado del cliente a través de su propia
+    /// asignación TURN sobre TCP (el paquete QUIC viaja encapsulado).
+    pub async fn dial_turn(
+        turn: &crate::turn::TurnConfig,
+        addr: SocketAddr,
+    ) -> Result<Self, DirectError> {
+        let config = client_quic_config()?;
+        let socket = crate::turn::connect(turn)
+            .await
+            .map_err(|e| DirectError::Connect(format!("TURN: {e}")))?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| DirectError::Config("no hay runtime async para quinn".into()))?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            runtime,
+        )?;
         let connecting = endpoint
             .connect_with(config, addr, "rd-direct")
             .map_err(|e| DirectError::Connect(e.to_string()))?;
@@ -347,6 +447,17 @@ pub fn agent_accepts_candidate(
         return allow_loopback;
     }
     client_ip == Some(ip)
+}
+
+/// Decide si el agente acepta un candidato `relay` del cliente: el agente solo
+/// enviará tráfico TURN hacia direcciones relayadas en el servidor TURN que él
+/// mismo tiene configurado, nunca hacia una IP arbitraria.
+pub fn agent_accepts_relay_candidate(addr: SocketAddr, turn_server_ip: IpAddr) -> bool {
+    let ip = addr.ip();
+    addr.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip == turn_server_ip
 }
 
 /// IP local de la interfaz que se usaría para llegar al servidor de señalización.
@@ -538,6 +649,49 @@ mod tests {
             Some(public_client),
             true
         ));
+        let turn_ip: IpAddr = "198.51.100.7".parse().unwrap();
+        assert!(agent_accepts_relay_candidate(
+            "198.51.100.7:3478".parse().unwrap(),
+            turn_ip
+        ));
+        assert!(!agent_accepts_relay_candidate(
+            "198.51.100.8:3478".parse().unwrap(),
+            turn_ip
+        ));
+        assert!(!agent_accepts_relay_candidate(
+            "198.51.100.7:0".parse().unwrap(),
+            turn_ip
+        ));
+    }
+
+    #[tokio::test]
+    async fn bind_with_stun_usa_el_mismo_socket_que_el_listener() {
+        let fake = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fake_addr = fake.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (n, from) = fake.recv_from(&mut buf).await.unwrap();
+            let req = crate::ice::StunMessage::decode(&buf[..n]).unwrap();
+            let mut resp =
+                crate::ice::StunMessage::with_txid(crate::ice::BINDING_SUCCESS, req.txid);
+            // El servidor ve la IP pública y el mismo puerto de origen.
+            let mapped: SocketAddr =
+                format!("203.0.113.10:{}", from.port()).parse().unwrap();
+            resp.add_xor_address(crate::ice::ATTR_XOR_MAPPED_ADDRESS, mapped);
+            fake.send_to(&resp.encode(), from).await.unwrap();
+        });
+        let localhost = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let (listener, mapped) = Listener::bind_with_stun(
+            localhost,
+            Some(fake_addr),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let mapped = mapped.expect("respuesta STUN");
+        assert_eq!(mapped.ip().to_string(), "203.0.113.10");
+        assert_eq!(mapped.port(), listener.port());
+        task.await.unwrap();
     }
 
     /// C.3: al abortar la tarea dueña de la conexión (fin de sesión), el otro

@@ -26,6 +26,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 futures-util.workspace = true
 rcgen.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]
 tokio-tungstenite.workspace = true

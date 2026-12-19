@@ -35,6 +35,19 @@ pub struct VerifyReport {
     pub last_hash: String,
 }
 
+/// Registro recién añadido al log, con su posición y hash en la cadena. Lo usan
+/// los almacenes secundarios (p. ej. SQLite en el servidor) para replicar la
+/// auditoría sin volver a calcular la cadena.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub seq: u64,
+    pub ts: u64,
+    pub kind: String,
+    pub data: Value,
+    pub prev: String,
+    pub hash: String,
+}
+
 struct State {
     seq: u64,
     prev: String,
@@ -122,31 +135,48 @@ impl AuditLog {
 
     /// Añade un registro y lo sincroniza a disco antes de devolver el control.
     pub fn append(&self, kind: &str, data: Value) -> Result<(), AuditError> {
+        self.append_record(kind, data).map(|_| ())
+    }
+
+    /// Como `append`, pero devuelve el registro con `seq`, `prev` y `hash`.
+    pub fn append_record(&self, kind: &str, data: Value) -> Result<AuditRecord, AuditError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let seq = state.seq + 1;
         let ts = now_millis();
         let data_json = serde_json::to_string(&data).map_err(|_| AuditError::Unreadable(0))?;
-        let hash = compute_hash(&state.prev, seq, ts, kind, &data_json);
+        let prev = state.prev.clone();
+        let hash = compute_hash(&prev, seq, ts, kind, &data_json);
         let line = json!({
             "seq": seq,
             "ts": ts,
             "kind": kind,
             "data": data,
-            "prev": state.prev,
+            "prev": prev,
             "hash": hash,
         });
         let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
         writeln!(file, "{line}")?;
         file.sync_data()?;
         state.seq = seq;
-        state.prev = hash;
-        Ok(())
+        state.prev = hash.clone();
+        Ok(AuditRecord {
+            seq,
+            ts,
+            kind: kind.to_string(),
+            data,
+            prev,
+            hash,
+        })
     }
 
     /// Registra una alerta de seguridad (además de un log de nivel error).
     pub fn alert(&self, reason: &str, data: Value) -> Result<(), AuditError> {
+        self.alert_record(reason, data).map(|_| ())
+    }
+
+    pub fn alert_record(&self, reason: &str, data: Value) -> Result<AuditRecord, AuditError> {
         tracing::error!(%reason, "ALERTA DE SEGURIDAD");
-        self.append("alert", json!({ "reason": reason, "details": data }))
+        self.append_record("alert", json!({ "reason": reason, "details": data }))
     }
 }
 

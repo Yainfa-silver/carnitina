@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use rd_audit::AuditLog;
-use rd_server::{app_with_state, tls, AppState};
+use rd_server::{app_with_state, store::ServerStore, tls, AppState};
 use tracing_subscriber::EnvFilter;
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -63,6 +63,15 @@ async fn main() -> ExitCode {
         }
     };
 
+    let db_path = env_path("RD_DB_PATH").unwrap_or_else(|| PathBuf::from("server-state.db"));
+    let store = match ServerStore::open(&db_path) {
+        Ok(store) => Arc::new(store),
+        Err(e) => {
+            eprintln!("no se pudo abrir la base de datos {}: {e}", db_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -71,9 +80,19 @@ async fn main() -> ExitCode {
         }
     };
     let scheme = if acceptor.is_some() { "wss" } else { "ws" };
-    tracing::info!(%addr, %scheme, audit = %audit_path.display(), "servidor de señalización escuchando");
+    tracing::info!(%addr, %scheme, audit = %audit_path.display(), db = %db_path.display(), "servidor de señalización escuchando");
 
-    let router = app_with_state(AppState::with_audit(audit));
+    let mut relay_ips = Vec::new();
+    if let Ok(spec) = std::env::var("RD_TURN_SERVER") {
+        if let Some(addr) = rd_net::turn::resolve_server(&spec, 443).await {
+            relay_ips.push(addr.ip());
+        }
+    }
+    let router = app_with_state(
+        AppState::with_audit(audit)
+            .with_store(store)
+            .with_relay_ips(relay_ips),
+    );
     let result = match acceptor {
         Some(acceptor) => tls::serve(listener, acceptor, router).await,
         None => {

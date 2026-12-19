@@ -30,12 +30,12 @@ fn admin_command(args: &[String], dir: &std::path::Path) -> Option<ExitCode> {
     let code = match cmd {
         "clients" => match store::load_paired(dir) {
             Ok(clients) if clients.is_empty() => {
-                println!("No hay clientes emparejados.");
+                println!("No hay equipos con acceso a este ordenador.");
                 ExitCode::SUCCESS
             }
             Ok(clients) => {
                 for c in clients {
-                    println!("{}  {}  (emparejado: {})", &c.client_public_key[..16.min(c.client_public_key.len())], c.client_name, c.paired_at_unix);
+                    println!("{}  {}  (con acceso desde: {})", &c.client_public_key[..16.min(c.client_public_key.len())], c.client_name, c.paired_at_unix);
                 }
                 ExitCode::SUCCESS
             }
@@ -51,11 +51,11 @@ fn admin_command(args: &[String], dir: &std::path::Path) -> Option<ExitCode> {
             };
             match store::revoke(dir, prefix) {
                 Ok(0) => {
-                    println!("Ningún cliente coincide con «{prefix}».");
+                    println!("Ningún equipo coincide con «{prefix}».");
                     ExitCode::FAILURE
                 }
                 Ok(n) => {
-                    println!("{n} cliente(s) revocado(s). Ya no podrán conectarse.");
+                    println!("{n} equipo(s) ya no tienen acceso. No podrán conectarse.");
                     if let Ok(log) = AuditLog::open(dir.join("audit.jsonl")) {
                         let _ = log.append("clients_revoked", serde_json::json!({ "count": n, "prefix": prefix }));
                     }
@@ -104,8 +104,22 @@ async fn main() -> ExitCode {
 
     let dir = store::data_dir();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = admin_command(&args, &dir) {
-        return code;
+    match args.first().map(String::as_str) {
+        Some("service") => {
+            return match rd_agent::service::run_as_service() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("servicio: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("session-helper") => {}
+        _ => {
+            if let Some(code) = admin_command(&args, &dir) {
+                return code;
+            }
+        }
     }
 
     let config = Config::from_env();
@@ -125,10 +139,10 @@ async fn main() -> ExitCode {
     };
 
     println!("==========================================================");
-    println!(" Agente de control remoto");
-    println!(" ID de este equipo : {}", identity.device_id());
-    println!(" Servidor          : {}", config.server_url);
-    println!(" Atajo de corte    : Ctrl+Alt+F12");
+    println!(" Escritorio remoto: este equipo");
+    println!(" Número de este equipo : {}", identity.device_id());
+    println!(" Servidor              : {}", config.server_url);
+    println!(" Terminar ahora        : botón de la barra roja o Ctrl+Alt+F12");
     println!("==========================================================");
     println!("Conectando con el servidor...");
 

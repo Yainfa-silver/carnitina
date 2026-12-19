@@ -9,8 +9,8 @@ use std::{process::Stdio, time::Duration};
 use futures_util::{SinkExt, StreamExt};
 use rd_crypto::{device_id_from_public_key, verify_hex, Ephemeral, Identity, Role, SecureChannel};
 use rd_proto::{
-    session_ready_payload, session_request_payload, ChannelFrame, Permissions, SignalMessage,
-    PROTOCOL_VERSION,
+    session_ready_payload, session_request_payload, ChannelFrame, DirectCandidateInfo, Permissions,
+    SignalMessage, PROTOCOL_VERSION,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -125,12 +125,12 @@ async fn agente_real_empareja_y_transmite_video() {
     let read_banner = async {
         while let Some(line) = lines.next_line().await.unwrap() {
             let line = line.trim();
-            if let Some(rest) = line.strip_prefix("ID de este equipo") {
+            if let Some(rest) = line.strip_prefix("Número de este equipo") {
                 if let Some((_, value)) = rest.split_once(':') {
                     device_id = value.trim().to_string();
                 }
             }
-            if line.contains("Código de emparejamiento") {
+            if line.contains("Código de acceso") {
                 if let Some((_, rest)) = line.split_once(':') {
                     code = rest
                         .split_whitespace()
@@ -283,7 +283,7 @@ async fn agente_real_empareja_y_transmite_video() {
         &mut ws,
         &SignalMessage::DirectOffer {
             session_id: session_id.clone(),
-            candidate: fake_candidate,
+            candidates: vec![DirectCandidateInfo::host(fake_candidate)],
         },
     )
     .await;
@@ -337,7 +337,7 @@ async fn agente_real_empareja_y_transmite_video() {
         &mut ws,
         &SignalMessage::DirectOffer {
             session_id: session_id.clone(),
-            candidate: candidate.clone(),
+            candidates: vec![DirectCandidateInfo::host(candidate.clone())],
         },
     )
     .await;

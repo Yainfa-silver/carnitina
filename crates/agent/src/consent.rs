@@ -51,48 +51,51 @@ impl ConsentPolicy for DenyAll {
     }
 }
 
-/// Diálogos nativos de Windows. Primero se pregunta por la vista; el control
-/// se pregunta aparte y por defecto es «No». Si el usuario deniega la vista,
-/// la sesión se rechaza entera.
+/// Diálogo nativo de Windows: una sola aprobación clara por solicitud, con
+/// «No permitir» por defecto y enfocado.
 #[cfg(windows)]
 pub struct DialogConsent;
 
 #[cfg(windows)]
 impl ConsentPolicy for DialogConsent {
     fn decide(&self, request: &ConsentRequest) -> Decision {
-        if request.requested.view {
-            let text = format!(
-                "«{}» quiere VER este equipo en tiempo real.\n\n¿Permitir la vista?",
-                request.requester
-            );
-            if !crate::win::ask_yes_no("Petición de conexión remota", &text) {
-                return Decision::Deny;
+        let what = match (request.requested.view, request.requested.control) {
+            (true, true) => crate::textos::QUIERE_VER_Y_CONTROLAR,
+            (true, false) => crate::textos::QUIERE_VER,
+            (false, true) => crate::textos::QUIERE_CONTROLAR,
+            (false, false) if request.requested.clipboard => {
+                crate::textos::QUIERE_PORTAPAPELES
             }
-        }
-        let mut granted = Permissions {
-            view: request.requested.view,
-            ..Permissions::default()
+            (false, false) => return Decision::Deny,
         };
-        if request.requested.control {
-            let text = format!(
-                "«{}» quiere CONTROLAR el ratón y el teclado de este equipo.\n\n¿Permitir el control?",
-                request.requester
-            );
-            granted.control = crate::win::ask_yes_no("Permiso de control", &text);
-        }
-        if granted.is_empty() {
-            Decision::Deny
+        let detail = if request.requested.clipboard
+            && (request.requested.view || request.requested.control)
+        {
+            crate::textos::PORTAPAPELES_DETALLE
         } else {
-            Decision::Allow(granted)
+            ""
+        };
+        let heading = crate::textos::titulo_quiere(&request.requester);
+        if crate::win::ask_permission(
+            crate::textos::TITULO_SOLICITUD,
+            &heading,
+            what,
+            detail,
+        ) {
+            Decision::Allow(request.requested)
+        } else {
+            Decision::Deny
         }
     }
 
     fn confirm_pairing(&self, client_name: &str) -> bool {
-        let text = format!(
-            "«{}» quiere emparejarse con este equipo para poder conectarse más adelante.\n\n¿Permitir el emparejamiento?",
-            client_name
-        );
-        crate::win::ask_yes_no("Solicitud de emparejamiento", &text)
+        let heading = crate::textos::primera_vez_titulo(client_name);
+        crate::win::ask_permission(
+            crate::textos::TITULO_PRIMERA_VEZ,
+            &heading,
+            "",
+            crate::textos::PRIMERA_VEZ_DETALLE,
+        )
     }
 }
 

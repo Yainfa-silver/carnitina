@@ -193,17 +193,22 @@ pub struct DxgiCapturer {
 
 impl DxgiCapturer {
     pub fn new() -> Result<Self, CaptureError> {
-        // SAFETY: creación de dispositivos y duplicación; los errores de la API se
-        // propagan como CaptureError.
-        unsafe { Self::create() }
+        Self::new_on(0)
     }
 
-    unsafe fn create() -> Result<Self, CaptureError> {
+    /// Abre la duplicación del monitor `monitor_index` (primario primero).
+    pub fn new_on(monitor_index: usize) -> Result<Self, CaptureError> {
+        // SAFETY: creación de dispositivos y duplicación; los errores de la API se
+        // propagan como CaptureError.
+        unsafe { Self::create_on(monitor_index) }
+    }
+
+    unsafe fn create_on(monitor_index: usize) -> Result<Self, CaptureError> {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()
             .map_err(|e| CaptureError::Unavailable(format!("CreateDXGIFactory1: {e}")))?;
-        // Primera salida adjunta al escritorio (normalmente la del adaptador principal).
-        let mut chosen: Option<(IDXGIAdapter1, IDXGIOutput)> = None;
-        'search: for adapter_index in 0..8u32 {
+        // Salidas adjuntas al escritorio, con el primario (origen 0,0) primero.
+        let mut outputs: Vec<(IDXGIAdapter1, IDXGIOutput, bool)> = Vec::new();
+        for adapter_index in 0..8u32 {
             let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {
                 break;
             };
@@ -213,14 +218,23 @@ impl DxgiCapturer {
                 };
                 if let Ok(desc) = output.GetDesc() {
                     if desc.AttachedToDesktop.as_bool() {
-                        chosen = Some((adapter.clone(), output));
-                        break 'search;
+                        let primary = desc.DesktopCoordinates.left == 0
+                            && desc.DesktopCoordinates.top == 0;
+                        outputs.push((adapter.clone(), output, primary));
                     }
                 }
             }
         }
-        let (adapter, output) = chosen.ok_or_else(|| {
-            CaptureError::Unavailable("DXGI: no hay salidas adjuntas al escritorio".into())
+        if let Some(pos) = outputs.iter().position(|(_, _, primary)| *primary) {
+            if pos != 0 {
+                let item = outputs.remove(pos);
+                outputs.insert(0, item);
+            }
+        }
+        let (adapter, output, _) = outputs.into_iter().nth(monitor_index).ok_or_else(|| {
+            CaptureError::Unavailable(format!(
+                "DXGI: no hay salida adjunta {monitor_index} al escritorio"
+            ))
         })?;
 
         let d3d_adapter: IDXGIAdapter = adapter

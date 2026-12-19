@@ -63,28 +63,62 @@ impl CaptureBackend {
     }
 }
 
-/// Abre una fuente de captura según el backend elegido.
+/// Lista de monitores del host (el primario primero). En Windows se enumeran
+/// con xcap; en otras plataformas la lista queda vacía.
+pub fn list_monitors() -> Vec<rd_proto::MonitorInfo> {
+    #[cfg(windows)]
+    {
+        match desktop::ordered_monitors() {
+            Ok(monitors) => monitors
+                .into_iter()
+                .map(|m| rd_proto::MonitorInfo {
+                    x: m.x().unwrap_or(0),
+                    y: m.y().unwrap_or(0),
+                    width: m.width().unwrap_or(0),
+                    height: m.height().unwrap_or(0),
+                    primary: m.is_primary().unwrap_or(false),
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Abre una fuente de captura según el backend elegido (monitor primario).
 pub fn open_source(backend: CaptureBackend) -> Result<Box<dyn FrameSource>, CaptureError> {
+    open_source_on(backend, 0)
+}
+
+/// Abre una fuente de captura para el monitor `monitor_index` (orden de
+/// `list_monitors`, primario primero).
+pub fn open_source_on(
+    backend: CaptureBackend,
+    monitor_index: usize,
+) -> Result<Box<dyn FrameSource>, CaptureError> {
     #[cfg(windows)]
     {
         match backend {
-            CaptureBackend::Dxgi => Ok(Box::new(dxgi::DxgiCapturer::new()?)),
-            CaptureBackend::Xcap => Ok(Box::new(desktop::DesktopCapturer::primary()?)),
-            CaptureBackend::Auto => match dxgi::DxgiCapturer::new() {
+            CaptureBackend::Dxgi => Ok(Box::new(dxgi::DxgiCapturer::new_on(monitor_index)?)),
+            CaptureBackend::Xcap => Ok(Box::new(desktop::DesktopCapturer::on(monitor_index)?)),
+            CaptureBackend::Auto => match dxgi::DxgiCapturer::new_on(monitor_index) {
                 Ok(capturer) => {
-                    tracing::info!("captura: DXGI Desktop Duplication");
+                    tracing::info!(monitor = monitor_index, "captura: DXGI Desktop Duplication");
                     Ok(Box::new(capturer))
                 }
                 Err(e) => {
                     tracing::warn!("DXGI no disponible ({e}); se usa captura GDI (xcap)");
-                    Ok(Box::new(desktop::DesktopCapturer::primary()?))
+                    Ok(Box::new(desktop::DesktopCapturer::on(monitor_index)?))
                 }
             },
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = backend;
+        let _ = (backend, monitor_index);
         Ok(Box::new(desktop::DesktopCapturer::primary()?))
     }
 }
@@ -98,30 +132,43 @@ pub mod desktop {
     use std::time::{SystemTime, UNIX_EPOCH};
     use xcap::Monitor;
 
+    /// Monitores de xcap con el primario en la posición 0 (orden estable para
+    /// el índice que se envía al cliente).
+    pub fn ordered_monitors() -> Result<Vec<Monitor>, CaptureError> {
+        let mut monitors = Monitor::all().map_err(|e| CaptureError::Unavailable(e.to_string()))?;
+        if let Some(pos) = monitors
+            .iter()
+            .position(|m| m.is_primary().unwrap_or(false))
+        {
+            if pos != 0 {
+                let primary = monitors.remove(pos);
+                monitors.insert(0, primary);
+            }
+        }
+        Ok(monitors)
+    }
+
     pub struct DesktopCapturer {
         monitor: Monitor,
     }
 
     impl DesktopCapturer {
         pub fn primary() -> Result<Self, CaptureError> {
-            let monitors = Monitor::all().map_err(|e| CaptureError::Unavailable(e.to_string()))?;
-            let monitor = monitors
-                .into_iter()
-                .find(|m| m.is_primary().unwrap_or(false))
-                .or_else(monitors_first)
-                .ok_or_else(|| CaptureError::Unavailable("no se encontró ningún monitor".into()))?;
+            Self::on(0)
+        }
+
+        pub fn on(index: usize) -> Result<Self, CaptureError> {
+            let monitors = ordered_monitors()?;
+            if monitors.is_empty() {
+                return Err(CaptureError::Unavailable(
+                    "no se encontró ningún monitor".into(),
+                ));
+            }
+            let monitor = monitors.into_iter().nth(index).ok_or_else(|| {
+                CaptureError::Unavailable(format!("monitor {index} fuera de rango"))
+            })?;
             Ok(Self { monitor })
         }
-    }
-
-    fn monitors_first() -> Option<Monitor> {
-        Monitor::all().ok().and_then(|mut v| {
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.remove(0))
-            }
-        })
     }
 
     impl FrameSource for DesktopCapturer {
