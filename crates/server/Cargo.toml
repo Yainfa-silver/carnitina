@@ -1,0 +1,31 @@
+[package]
+name = "rd-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rd-proto.workspace = true
+rd-crypto.workspace = true
+rd-audit.workspace = true
+axum.workspace = true
+tower.workspace = true
+hyper = { version = "1", features = ["server"] }
+hyper-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+rcgen.workspace = true
+
+[dev-dependencies]
+rd-net.workspace = true
+tokio-tungstenite.workspace = true

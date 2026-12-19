@@ -1,0 +1,157 @@
+# Remote Desktop
+
+Aplicación de control remoto de escritorio con foco en latencia baja y seguridad fuerte.
+
+- Plan completo: [PLAN.md](PLAN.md)
+- Fase 1 (MVP): [docs/FASE1.md](docs/FASE1.md)
+- **Fase 2 (seguridad y robustez): [docs/FASE2.md](docs/FASE2.md)**
+- Canal directo P2P (QUIC) y medición de RTT: [docs/FASE3.md](docs/FASE3.md)
+- Captura DXGI y códec H.264: [docs/FASE4.md](docs/FASE4.md)
+- Bloque B (rendimiento de vídeo: sin copias, hilos, parches JPEG): [docs/BLOQUE_B.md](docs/BLOQUE_B.md)
+- Modelo de amenazas: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
+- Publicación firmada: [docs/RELEASE.md](docs/RELEASE.md)
+- Política de seguridad: [SECURITY.md](SECURITY.md)
+
+> Estado: MVP en Windows con seguridad de Fase 2 implementada. **Sin auditoría externa:
+> no usar en producción.**
+
+## Estructura
+
+```
+crates/
+├── proto/     Tipos compartidos: señalización, permisos, eventos de entrada, frames del canal
+├── crypto/    Ed25519, X25519+HKDF, ChaCha20-Poly1305, DPAPI, almacén de claves, verificación de releases
+├── audit/     Registro de auditoría con cadena de hashes
+├── net/       Conexión wss (TLS 1.3) y canal directo QUIC P2P (UDP) para agente y cliente
+├── media/     NV12 ↔ RGBA y códec H.264 sobre Media Foundation (codificador/decodificador)
+├── agent/     Agente host (Windows)
+│   └── src/
+│       ├── capture/    DXGI Desktop Duplication (por defecto) con reserva GDI (xcap)
+│       ├── encode/     JPEG por software y H.264 (Media Foundation); auto cae a JPEG si el hardware falla
+│       ├── input/      SendInput con PermissionGuard
+│       ├── transport/  Bucle de red: registro, emparejamiento, sesión, límites, auditoría
+│       ├── store.rs    Identidad (DPAPI) y clientes emparejados; revocación
+│       ├── consent.rs  Diálogos Sí/No separados para vista y control
+│       └── win.rs      Diálogos, atajo Ctrl+Alt+F12, indicador
+├── server/    Señalización + relay cifrado (axum + TLS 1.3); límites y alertas
+│   └── src/bin/gen_dev_cert.rs   Certificado autofirmado de desarrollo
+└── client/    Viewer de escritorio (eframe/egui)
+fuzz/          Harness de cargo-fuzz (no forma parte del workspace)
+```
+
+## Requisitos
+
+- Rust estable ([rustup](https://rustup.rs)).
+- Windows: Visual Studio Build Tools con «Desarrollo para escritorio con C++».
+
+## Puesta en marcha (Windows)
+
+### 1. Certificado de desarrollo
+
+```powershell
+cargo run -p rd-server --bin gen_dev_cert -- dev-certs
+```
+
+Genera `dev-certs\cert.pem` y `dev-certs\key.pem`. Para producción usa un certificado de una CA real.
+
+### 2. Servidor
+
+```powershell
+$env:RD_TLS_CERT = "dev-certs\cert.pem"
+$env:RD_TLS_KEY  = "dev-certs\key.pem"
+cargo run --release -p rd-server
+```
+
+Escucha en `127.0.0.1:8443` por defecto (`RD_BIND` para cambiarlo).
+
+### 3. Agente (equipo que se controla)
+
+```powershell
+$env:RD_SERVER_URL = "wss://localhost:8443/ws"
+$env:RD_TLS_CA     = "dev-certs\cert.pem"   # solo si el certificado no es de una CA pública
+cargo run --release -p rd-agent
+```
+
+Muestra el ID del equipo y un código de 6 dígitos (caduca en 5 minutos).
+
+### 4. Cliente
+
+```powershell
+$env:RD_SERVER_URL = "wss://localhost:8443/ws"
+$env:RD_TLS_CA     = "dev-certs\cert.pem"
+cargo run --release -p rd-client
+```
+
+Introduce ID y código, pulsa **Emparejar** y acepta en el host. Después pulsa **Conectar**
+(marca «Solo ver» si no quieres dar control) y acepta en el host la vista y, si procede, el control.
+
+Durante la sesión, la barra inferior muestra `Canal: Directo (P2P)` si cliente y agente están en
+la misma red y el canal QUIC directo funciona, o `Canal: Relay (servidor)` si van por el servidor,
+junto con el RTT medido (Ping/Pong). Windows puede pedir permiso de firewall para el puerto UDP
+efímero del cliente que ofrece el canal directo. Si estás en otra red (NAT), se usa el relay.
+
+### Atajo de corte
+
+**Ctrl+Alt+F12** en el host cierra la sesión en cualquier momento.
+
+## Comandos de administración del agente
+
+```powershell
+cargo run -p rd-agent -- clients              # lista clientes emparejados
+cargo run -p rd-agent -- revoke <prefijo>     # revoca clientes por prefijo de clave
+cargo run -p rd-agent -- revoke all           # revoca todos
+cargo run -p rd-agent -- audit-verify         # comprueba la cadena de auditoría local
+cargo run -p rd-agent -- identity             # muestra el ID de este equipo
+```
+
+## Variables de entorno
+
+| Variable | Componente | Por defecto |
+|---|---|---|
+| `RD_TLS_CERT`, `RD_TLS_KEY` | servidor | obligatorias salvo `RD_INSECURE_DEV=1` |
+| `RD_BIND` | servidor | `127.0.0.1:8443` |
+| `RD_AUDIT_LOG` | servidor | `server-audit.jsonl` |
+| `RD_SERVER_URL` | agente / cliente | `wss://localhost:8443/ws` |
+| `RD_TLS_CA` | agente / cliente | (raíces públicas) |
+| `RD_INSECURE_DEV` | todos | `0`. `1` permite `ws://` (solo desarrollo local) |
+| `RD_DATA_DIR` | agente / cliente | `%LOCALAPPDATA%\RemoteDesktop\{agent,client}` |
+| `RD_DEVICE_NAME` | agente | nombre del equipo |
+| `RD_FPS`, `RD_JPEG_QUALITY` | agente | `20`, `65` |
+| `RD_CAPTURE` | agente | `auto` (DXGI y, si falla, xcap). Valores: `auto`, `dxgi`, `xcap` |
+| `RD_VIDEO` | agente | `auto` (H.264 solo si el hardware funciona; si no, JPEG). Valores: `auto`, `jpeg`, `h264` |
+| `RD_VIDEO_BITRATE_KBPS` | agente | `8000` |
+| `RD_MAX_SESSION_SECS` | agente | `3600` |
+| `RD_IDLE_TIMEOUT_SECS` | agente | `900` |
+| `RUST_LOG` | todos | `info` |
+
+## Pruebas
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+Pruebas con escritorio real (requieren sesión gráfica interactiva):
+
+```powershell
+cargo test -p rd-agent --lib capture::dxgi -- --ignored --nocapture
+cargo test -p rd-agent --test e2e -- --ignored --nocapture
+```
+
+Estado del vídeo: captura DXGI activa por defecto; H.264 por hardware (NVENC) aún no
+codifica desde memoria del sistema (ver [docs/FASE4.md](docs/FASE4.md)), así que `auto`
+sigue usando JPEG; `RD_VIDEO=h264` permite probar el códec software (latencia alta).
+
+Fuzzing (requiere Linux o WSL con nightly):
+
+```bash
+cargo install cargo-fuzz
+cd fuzz && cargo fuzz run channel_frame
+```
+
+## Principios
+
+- **Denegar por defecto**: permisos vacíos, consentimiento «No» por defecto, `PermissionGuard`.
+- **Cifrado extremo a extremo** con claves efímeras firmadas por ambos extremos.
+- **Sin puertos entrantes en el agente**.
+- **Sin `unsafe`** fuera de Win32 y DPAPI, con `SAFETY` documentado.

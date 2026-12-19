@@ -1,0 +1,30 @@
+[package]
+name = "rd-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+rd-proto = { path = "../crates/proto" }
+
+[[bin]]
+name = "channel_frame"
+path = "fuzz_targets/channel_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signal_message"
+path = "fuzz_targets/signal_message.rs"
+test = false
+doc = false
+bench = false
+
+# Crate independiente: no forma parte del workspace principal.
+[workspace]

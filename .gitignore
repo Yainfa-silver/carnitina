@@ -1,0 +1,16 @@
+/target
+fuzz/target
+fuzz/corpus
+fuzz/artifacts
+**/*.rs.bk
+.env
+*.pdb
+*.log
+*.tmp
+
+# Certificados, claves y registros locales: nunca al repositorio
+dev-certs/
+*.pem
+*.key
+*.jsonl
+server-audit.jsonl

@@ -1,0 +1,110 @@
+# Modelo de amenazas (STRIDE)
+
+Alcance: agente (host), cliente (viewer), servidor de señalización/relay, registro de auditoría
+y canal de actualizaciones. Versión: Fase 2.
+
+## 1. Activos
+
+| Activo | Por qué importa |
+|---|---|
+| Control del escritorio del host | Un atacante con control puede hacer cualquier cosa en el equipo. |
+| Contenido de la pantalla y teclado | Contraseñas, datos personales y corporativos. |
+| Clave privada del agente y del cliente | Suplantar el dispositivo o el cliente. |
+| Lista de clientes emparejados | Quién puede conectarse sin aprobación cada vez. |
+| Binario del agente | Un agente troyanizado da acceso total a todos los equipos que lo instalen. |
+| Registro de auditoría | Evidencia de qué pasó y cuándo. |
+
+## 2. Actores
+
+- **Atacante de red**: observa y modifica tráfico entre cliente, servidor y agente.
+- **Atacante externo sin cuenta**: puede conectarse al servidor y enviar mensajes arbitrarios.
+- **Cliente malicioso emparejado**: ya tiene una relación de confianza; puede abusar de ella.
+- **Estafador de soporte técnico**: convence a una víctima para aceptar una sesión.
+- **Atacante con acceso local** al equipo del usuario (malware ya presente).
+- **Operador del servidor**: no debe poder leer contenido de sesiones.
+
+## 3. Análisis por categoría
+
+### S — Suplantación
+
+| Amenaza | Mitigación implementada | Riesgo residual |
+|---|---|---|
+| Un servidor falso se hace pasar por el servidor real | TLS 1.3 con verificación de certificado (`rd-net`); `ws://` solo con `RD_INSECURE_DEV=1`. | Si el usuario confía en una CA comprometida. |
+| Un agente falso se hace pasar por un equipo emparejado | El agente firma el reto del servidor con su clave Ed25519; el ID se deriva de la clave. Cliente verifica la clave del agente contra la fijada al emparejar. | Pérdida de la clave privada del agente. |
+| Cliente falso pide sesión | La solicitud va firmada y el agente comprueba que la clave está emparejada. | Clave de cliente robada. Mitigable con `rd-agent revoke`. |
+| Un intermediario se coloca en la sesión (MITM sobre el relay) | Claves efímeras X25519 firmadas por ambos extremos; la firma vincula `session_id`, `token`, ambas claves y los permisos. | Ninguno conocido a nivel criptográfico. |
+| Código de emparejamiento adivinado | 6 dígitos, un solo uso, 5 min, 5 intentos por código, 5 intentos/min por IP, alerta cada 5 fallos. | Un atacante con muchas IPs puede probar más códigos; el host debe aprobar siempre. |
+| Un servidor QUIC falso en el canal directo | El certificado autofirmado de QUIC no se valida; la identidad se demuestra con el `Confirm` cifrado con subclaves de la sesión (X25519 firmado). | Un intermediario no puede completar el `Confirm`; sí puede provocar que el intento falle y se siga por el relay. |
+| Candidato directo envenenado (SSRF / redirección) | El servidor solo acepta `DirectOffer` del cliente de una sesión activa y con `ip:puerto` válido; el agente solo conecta saliente a esa dirección. | El cliente emparejado puede hacer que el agente envíe paquetes QUIC Initial a una IP:puerto arbitrarios (una sola vez por sesión, 6 s). Es un abuso limitado de la confianza ya concedida. |
+| Fuga de la IP local del cliente | El candidato viaja solo por la señalización TLS hacia el servidor y el agente de la sesión. | El servidor y el agente ven la IP local del cliente (metadato adicional). |
+
+### T — Manipulación
+
+| Amenaza | Mitigación | Riesgo residual |
+|---|---|---|
+| Modificar, reordenar o repetir paquetes de sesión | ChaCha20-Poly1305 con contadores estrictos por dirección y AAD = `session_id`. Cualquier fallo cierra la sesión y genera alerta. | Ninguno conocido. |
+| Modificar el registro de auditoría | Cadena de hashes SHA-256 (`rd-audit`); `audit-verify` y la apertura del log detectan alteraciones e inserciones. | Truncar los últimos registros no se detecta solo con la cadena: replicar periódicamente el último hash a un almacén externo. |
+| Modificar el binario del agente | Actualizaciones con manifiesto firmado Ed25519, hash y tamaño; rechazo de downgrade (`rd_crypto::release`). Firma de código Authenticode (ver `RELEASE.md`). | Compromiso de la clave de publicación. |
+| Modificar la clave privada en disco | Clave cifrada con DPAPI (usuario de Windows). | Malware que ya actúa como el usuario puede descifrarla. |
+| Permisos escalados por el agente | El cliente pide permisos y los firma; el servidor rechaza cualquier concesión que no sea subconjunto de lo pedido; el cliente lo vuelve a comprobar. | Un agente comprometido puede conceder lo que quiera *a su propio cliente*, pero no más de lo pedido. |
+
+### R — Repudio
+
+| Amenaza | Mitigación | Riesgo residual |
+|---|---|---|
+| El usuario niega haber aprobado una sesión | Auditoría local en el host de cada decisión (`session_decision`) con permisos pedidos y concedidos; auditoría en el servidor de cada solicitud. | Quien controla el host puede alterar el log si ya tiene privilegios: la cadena lo detecta, no lo impide. |
+| El cliente niega haber pedido una sesión | Cada solicitud está firmada con la clave del cliente. | Ninguno conocido. |
+
+### I — Divulgación de información
+
+| Amenaza | Mitigación | Riesgo residual |
+|---|---|---|
+| El servidor (o un intruso en él) lee pantalla o teclas | Cifrado extremo a extremo entre cliente y agente; el servidor solo reenvía bytes cifrados. | Metadatos: quién se conecta con quién, cuándo y cuánto dura. |
+| Escucha en la red | TLS 1.3 en señalización; el canal de sesión va cifrado además por dentro. | Ninguno conocido. |
+| Claves en disco legibles | DPAPI en Windows. | Ver T. |
+| Logs con datos sensibles | Solo se registran IDs, nombres de cliente (saneados), claves truncadas a 16 caracteres y motivos. Nunca contenido. | Nombres de cliente en el log: son datos personales. |
+| Enumeración de dispositivos | IDs de 64 bits derivados de clave pública; sin listado público. | Un ID conocido sigue requiriendo código y aprobación. |
+
+### D — Denegación de servicio
+
+| Amenaza | Mitigación | Riesgo residual |
+|---|---|---|
+| Inundación de mensajes | Token bucket por conexión: 50 mensajes de señalización de ráfaga y 25/s; 4000 binarios de ráfaga y 2000/s; cierre tras 200 infracciones seguidas. | Un atacante con muchas conexiones (ver siguiente). |
+| Muchas conexiones desde una IP | Máximo 20 conexiones simultáneas por IP (`429`). | IPs distribuidas: requiere protección en el borde (WAF/DDoS de la nube). |
+| Conexiones que nunca se autentican | Timeout de 20 s sin registro ni emparejamiento; handshake TLS con timeout de 10 s. | Conexiones lentas dentro del límite de tiempo. |
+| Mensajes enormes | Límite de 8 MiB por mensaje WebSocket y 64 KiB para señalización. | Ninguno conocido. |
+| Cuelgue por panic con entrada maliciosa | Decodificadores sin `unwrap` sobre datos externos; pruebas de robustez y harness de fuzzing (`fuzz/`). | Fuzzing aún no ejecutado en CI (ver FASE2.md). |
+| Agente que se desconecta constantemente | El servidor reemplaza la conexión anterior del mismo ID y audita la desconexión. | Un atacante con la clave del agente puede desplazarlo. |
+
+### E — Elevación de privilegios
+
+| Amenaza | Mitigación | Riesgo residual |
+|---|---|---|
+| Cliente emparejado obtiene control sin permiso | Permisos por sesión; `PermissionGuard` en el inyector; el agente nunca captura si no hay `view`. | Ninguno conocido. |
+| Sesión dura indefinidamente | Duración máxima (`RD_MAX_SESSION_SECS`, 1 h) e inactividad (`RD_IDLE_TIMEOUT_SECS`, 15 min). | Dentro del límite, el cliente tiene el control. |
+| Un cliente revocado sigue entrando | `rd-agent revoke` elimina la clave de la lista; la comprobación se hace en cada solicitud. | Sesiones ya abiertas hasta que se cierren (el corte local siempre está disponible). |
+| Ejecución de código por el propio agente | `unsafe_code = "deny"` en el workspace; `unsafe` solo en módulos Win32 acotados (`dpapi.rs`, `win.rs`, `input::win`, `capture/dxgi.rs`, `media/h264.rs`), con `SAFETY` documentado y `allow(unsafe_code)` local. | Las llamadas Win32 y los MFT de Media Foundation son superficie de riesgo. |
+| Entrada maliciosa al decodificador de vídeo | El H.264/JPEG solo procede del agente emparejado (clave verificada y canal cifrado); aun así el decodificador de Media Foundation procesa datos del par. | Un agente comprometido o un fallo del decodificador del sistema podría afectar al cliente; aislamiento/sandbox del decodificador pendiente. El codificador H.264 software está descartado en modo `auto` por latencia. |
+
+## 4. Amenazas fuera del alcance actual
+
+- **Pantalla de login, UAC y escritorio seguro**: no se controlan (requiere servicio SYSTEM, Fase 3).
+- **Malware con privilegios de administrador en el host**: puede inyectar en el proceso del agente, leer su memoria o desactivar el indicador. No hay defensa completa en espacio de usuario.
+- **Compromiso del proveedor de la nube o del operador del servidor**: los metadatos siguen siendo visibles para el operador.
+- **Ataques de canal lateral sobre la CPU del host**: fuera de alcance.
+- **Coacción del usuario local**: el consentimiento depende de que el usuario lea el diálogo.
+
+## 5. Riesgo social: estafas de soporte técnico
+
+El principal vector real para este tipo de software es la ingeniería social. Medidas:
+- El diálogo del host indica el **nombre del cliente** y los **permisos exactos** (ver / controlar) por separado.
+- El control es **«No» por defecto**.
+- Indicador rojo permanente con el modo activo y atajo de corte **Ctrl+Alt+F12**.
+- El emparejamiento requiere aprobación explícita en el host; un código de soporte no basta.
+- Límite de duración e inactividad.
+
+Pendiente recomendado: avisos en la interfaz del cliente sobre estafas de soporte técnico.
+
+## 6. Mantenimiento
+
+Revisar este documento al cambiar el protocolo, añadir permisos (portapapeles, archivos, audio) o cambiar el modelo de confianza. Cada nueva capacidad debe añadir su fila en cada categoría STRIDE aplicable.
