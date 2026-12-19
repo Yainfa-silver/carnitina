@@ -57,6 +57,20 @@ struct DirectState {
     plain_tx: mpsc::Sender<Vec<u8>>,
     events_rx: mpsc::UnboundedReceiver<DirectEvent>,
     ready: bool,
+    /// Tarea del canal directo (listener no; el agente marca). Al soltar el estado
+    /// (fin de sesión, PeerDisconnected, corte local…) se aborta de inmediato: la
+    /// conexión QUIC se cierra y su endpoint se libera sin esperar timeouts.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DirectState {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn insecure_dev() -> bool {
+    std::env::var("RD_INSECURE_DEV").map(|v| v == "1").unwrap_or(false)
 }
 
 struct ActiveSession {
@@ -82,14 +96,15 @@ fn direct_aad(session_id: &str) -> Vec<u8> {
 
 /// Intenta establecer el canal directo (el agente marca, el cliente escucha QUIC).
 /// La tarea termina sola si falla o si se cierra el canal; siempre emite `Closed`.
+/// Devuelve el emisor de tramos en claro y el `JoinHandle` para poder abortarla.
 fn spawn_direct_agent(
     addr: SocketAddr,
     keys: SessionKeys,
     aad: Vec<u8>,
     events: mpsc::UnboundedSender<DirectEvent>,
-) -> mpsc::Sender<Vec<u8>> {
+) -> (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
     let (plain_tx, mut plain_rx) = mpsc::channel::<Vec<u8>>(2);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let result: Result<(), String> = async {
             let conn = tokio::time::timeout(Duration::from_secs(6), DirectConn::dial(addr))
                 .await
@@ -150,7 +165,7 @@ fn spawn_direct_agent(
         }
         let _ = events.send(DirectEvent::Closed);
     });
-    plain_tx
+    (plain_tx, task)
 }
 
 fn audit(log: &AuditLog, kind: &str, data: serde_json::Value) {
@@ -485,21 +500,36 @@ async fn run_connection(
                                     active = None;
                                 }
                             }
-                            SignalMessage::DirectCandidate { session_id, candidate } => {
-                                // Un solo intento por sesión; si falla se sigue por el relay.
+                            SignalMessage::DirectCandidate { session_id, candidate, client_ip } => {
+                                // Un solo intento a la vez; si falla se sigue por el relay.
                                 if let Some(sess) = active.as_mut() {
                                     if sess.session_id == session_id && sess.direct.is_none() {
                                         match candidate.parse::<SocketAddr>() {
                                             Ok(addr) => {
-                                                let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-                                                let plain_tx = spawn_direct_agent(
+                                                // Defensa en profundidad: aunque el servidor ya
+                                                // filtra, el agente solo conecta a IPs privadas
+                                                // de LAN, a la IP declarada del cliente o a
+                                                // loopback en desarrollo. Nunca a terceros.
+                                                let declared_client =
+                                                    client_ip.parse::<std::net::IpAddr>().ok();
+                                                if rd_net::direct::agent_accepts_candidate(
                                                     addr,
-                                                    sess.keys.derive_subkeys("direct"),
-                                                    direct_aad(&sess.session_id),
-                                                    ev_tx,
-                                                );
-                                                audit(audit_log, "direct_attempt", json!({ "session_id": session_id, "candidate": addr.to_string() }));
-                                                sess.direct = Some(DirectState { plain_tx, events_rx: ev_rx, ready: false });
+                                                    declared_client,
+                                                    insecure_dev(),
+                                                ) {
+                                                    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                                                    let (plain_tx, task) = spawn_direct_agent(
+                                                        addr,
+                                                        sess.keys.derive_subkeys("direct"),
+                                                        direct_aad(&sess.session_id),
+                                                        ev_tx,
+                                                    );
+                                                    audit(audit_log, "direct_attempt", json!({ "session_id": session_id, "candidate": addr.to_string(), "client_ip": client_ip }));
+                                                    sess.direct = Some(DirectState { plain_tx, events_rx: ev_rx, ready: false, task });
+                                                } else {
+                                                    audit(audit_log, "direct_candidate_rejected", json!({ "session_id": session_id, "candidate": addr.to_string(), "client_ip": client_ip }));
+                                                    tracing::warn!(candidate = %addr, %client_ip, "candidato directo rechazado por política");
+                                                }
                                             }
                                             Err(_) => tracing::warn!("candidato directo no válido: {candidate}"),
                                         }
@@ -866,5 +896,107 @@ mod tests {
             }
             other => panic!("se esperaba Video, llegó {other:?}"),
         }
+    }
+
+    fn test_session_keys() -> SessionKeys {
+        let ce = Ephemeral::generate();
+        let ae = Ephemeral::generate();
+        let c_pub = ce.public_hex();
+        let a_pub = ae.public_hex();
+        ce.derive_keys(&a_pub, "s", "t", &c_pub, &a_pub)
+            .expect("claves de prueba")
+    }
+
+    /// C.4: un servidor QUIC falso (sin las subclaves de sesión) no puede completar
+    /// el `Confirm`; el agente rechaza el intento, cierra y emite `Closed` (y sigue
+    /// por el relay en el bucle principal). El agente nunca manda su Confirm en claro.
+    #[tokio::test]
+    async fn quic_falso_no_completa_confirm_y_emite_closed() {
+        let localhost: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let listener = rd_net::direct::Listener::bind_on(localhost).unwrap();
+        let addr = SocketAddr::new(localhost, listener.port());
+        let keys = test_session_keys();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let (_plain_tx, task) = spawn_direct_agent(
+            addr,
+            keys.derive_subkeys("direct"),
+            direct_aad("sesion-falsa"),
+            ev_tx,
+        );
+
+        let fake = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("el agente no conectó al listener falso")
+            .unwrap();
+        // Primer mensaje del agente: su Confirm cifrado (no se puede leer en claro).
+        let mut recv = fake.accept_recv().await.unwrap();
+        let agent_ct = recv.recv().await.unwrap();
+        assert_ne!(
+            agent_ct,
+            ChannelFrame::Confirm.encode(),
+            "el Confirm no debe viajar en claro"
+        );
+        assert!(
+            agent_ct.len() >= 17,
+            "el Confirm cifrado debe incluir el tag de autenticación (len {})",
+            agent_ct.len()
+        );
+        // El falso no conoce las subclaves: cualquier cosa que envíe será rechazada.
+        let mut send = fake.open_send().await.unwrap();
+        send.send(&[0x5A; 64]).await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .expect("la tarea directa no terminó tras un Confirm inválido")
+            .expect("canal de eventos cerrado");
+        assert!(
+            matches!(ev, DirectEvent::Closed),
+            "se esperaba DirectEvent::Closed"
+        );
+        // El agente además cerró la conexión QUIC: el extremo falso lo observa.
+        let closed = tokio::time::timeout(Duration::from_secs(3), recv.recv()).await;
+        assert!(
+            matches!(closed, Ok(Err(_))),
+            "el agente debió cerrar la conexión con el extremo falso"
+        );
+        let _ = task.await;
+    }
+
+    /// C.3: al soltar `DirectState` (fin de sesión), su `Drop` aborta la tarea del
+    /// canal directo y la conexión QUIC se cierra de inmediato, sin esperar timeouts.
+    #[tokio::test]
+    async fn soltar_direct_state_aborta_la_tarea_y_cierra_la_conexion() {
+        let localhost: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        let listener = rd_net::direct::Listener::bind_on(localhost).unwrap();
+        let addr = SocketAddr::new(localhost, listener.port());
+        let keys = test_session_keys();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (plain_tx, task) = spawn_direct_agent(
+            addr,
+            keys.derive_subkeys("direct"),
+            direct_aad("sesion-cierre"),
+            ev_tx,
+        );
+        let state = DirectState {
+            plain_tx,
+            events_rx: ev_rx,
+            ready: false,
+            task,
+        };
+
+        let fake = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("el agente no conectó")
+            .unwrap();
+        // El agente ya envió su Confirm cifrado y espera el del cliente.
+        let mut recv = fake.accept_recv().await.unwrap();
+        let agent_ct = recv.recv().await.unwrap();
+        assert!(agent_ct.len() >= 17);
+
+        drop(state);
+        let res = tokio::time::timeout(Duration::from_secs(2), recv.recv())
+            .await
+            .expect("soltar DirectState no cerró el canal directo de inmediato");
+        assert!(res.is_err(), "recv debe fallar al cerrarse la conexión");
     }
 }

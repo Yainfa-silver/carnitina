@@ -12,6 +12,7 @@ workspace = true
 rd-proto.workspace = true
 rd-crypto.workspace = true
 rd-audit.workspace = true
+rd-net.workspace = true
 axum.workspace = true
 tower.workspace = true
 hyper = { version = "1", features = ["server"] }
@@ -27,5 +28,4 @@ futures-util.workspace = true
 rcgen.workspace = true
 
 [dev-dependencies]
-rd-net.workspace = true
 tokio-tungstenite.workspace = true

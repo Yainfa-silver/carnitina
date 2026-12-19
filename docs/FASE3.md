@@ -1,5 +1,11 @@
 # Transporte directo P2P y medición de latencia
 
+> **Nota de estado (19/12/2026).** Esta es la descripción de la Fase 3; los Bloques B y
+> C cambiaron después varios puntos (marcados abajo): listener ligado solo a la IP
+> elegida, candidatos validados, cierre coordinado y protocolo actual **v7**. El estado
+> vigente está en [BLOQUE_C.md](BLOQUE_C.md), [BLOQUE_D.md](BLOQUE_D.md) y
+> [ESTUDIO_Y_PLAN.md](ESTUDIO_Y_PLAN.md).
+
 Primer bloque de la siguiente fase: bajar la latencia del transporte antes de tocar
 captura/codificación (DXGI + H.264 por hardware queda como siguiente bloque).
 
@@ -16,11 +22,13 @@ captura/codificación (DXGI + H.264 por hardware queda como siguiente bloque).
 ## Cómo se establece
 
 1. La sesión arranca por el relay de siempre (señalización, `SessionReady`, `Confirm` por WS).
-2. El **cliente (viewer)** abre un `Listener` QUIC efímero en `0.0.0.0:0` (puerto UDP aleatorio)
-   y envía `DirectOffer { session_id, candidate: "<ip-local>:<puerto>" }`. La IP local es la de
-   la interfaz que se usaría para llegar al servidor de señalización.
-3. El servidor valida que la oferta viene del cliente de una sesión activa con esa sesión y
-   reenvía `DirectCandidate` al agente.
+2. El **cliente (viewer)** abre un `Listener` QUIC efímero **ligado solo a la IP local
+   de la interfaz hacia el servidor** (`Listener::bind_on(ip)` desde el Bloque C; antes
+   escuchaba en `0.0.0.0:0`) y envía `DirectOffer { session_id, candidate: "<ip>:<puerto>" }`.
+3. El servidor valida que la oferta viene del cliente de una sesión activa y que la IP
+   del candidato es la observada del cliente o una IP privada de LAN (Bloque C; una
+   pública ajena recibe `invalid_candidate`), y reenvía `DirectCandidate` con
+   `client_ip`.
 4. El **agente** (sin abrir puertos: conexión saliente) valida el candidato, conecta por QUIC
    con un tiempo límite de 6 s, abre su stream y **envía primero su `Confirm`**; luego acepta
    el stream del cliente y comprueba el `Confirm` recibido.
@@ -43,13 +51,16 @@ stream del otro.
   sesión firmadas por ambos extremos: un servidor QUIC falso no puede responder el `Confirm`.
   QUIC aporta cifrado de transporte, fiabilidad y control de congestión; el contenido sigue
   cifrado extremo a extremo con ChaCha20-Poly1305.
-- **Candidato**: el servidor exige que la oferta venga del cliente de la sesión activa y que sea
-  una `ip:puerto` válida con puerto distinto de cero. El agente solo marca la dirección recibida;
-  no acepta conexiones entrantes.
-- **Riesgo nuevo**: el cliente abre un puerto UDP de escucha mientras hay sesión. Es efímero y
-  solo sirve el protocolo QUIC del canal directo; Windows puede pedir permiso de firewall.
-  El servidor ve la IP local del cliente dentro del candidato (metadato adicional de
-  señalización; ya veía su IP pública).
+- **Candidato** (endurecido en el Bloque C): el servidor exige que la oferta venga del
+  cliente de la sesión activa y que la IP sea la observada o una privada de LAN; el
+  agente revalida (privada / IP declarada del cliente / loopback solo con
+  `RD_INSECURE_DEV=1`). El agente sigue sin aceptar conexiones entrantes: solo marca.
+- **Cierre** (Bloque C): al terminar la sesión se aborta la tarea directa en ambos
+  extremos y la conexión QUIC se cierra de inmediato.
+- **Riesgo nuevo**: el cliente abre un puerto UDP de escucha (solo en su IP local)
+  mientras hay sesión. Es efímero y solo sirve el protocolo QUIC del canal directo;
+  Windows puede pedir permiso de firewall. El servidor ve la IP local del cliente en el
+  candidato y el agente recibe además la IP observada del cliente (`client_ip`).
 
 ## Medición de latencia
 
@@ -64,17 +75,21 @@ depende de que los relojes de ambos equipos estén sincronizados.
   `SignalMessage::DirectCandidate { session_id, candidate }` (servidor → agente).
 - `ChannelFrame::Ping(u64)` y `ChannelFrame::Pong(u64)`.
 - `ClientConfig`/rutas de agente y cliente usan el nuevo crate `rd-net` (`direct` para QUIC).
+- Versión actual del protocolo: **v7**. `DirectCandidate` añade `client_ip` (Bloque C);
+  el canal directo admite `RequestKeyframe` (Bloque B).
 
 ## Verificación
 
-- `rd-net`: conexión QUIC loopback con tramas de 300 KB y 200 KB en ambos sentidos; dial a un
-  puerto UDP cerrado falla en lugar de colgarse; IP local hacia una URL loopback.
+- `rd-net`: 8 tests (conexión QUIC loopback con tramas grandes, dial a puerto cerrado,
+  IP local, validación de candidatos del agente, listener en la IP elegida, aborto que
+  cierra la conexión, parser de trama con longitud y liberación de endpoints).
 - `rd-crypto`: las subclaves derivadas no abren lo cifrado con las claves de sesión ni son
   iguales entre etiquetas distintas.
-- `rd-proto`: Ping/Pong por el canal y rechazo de longitudes inválidas.
-- `rd-agent` e2e (`--ignored`, requiere escritorio): tras verificar el vídeo por relay, ofrece un
-  candidato QUIC, el agente real conecta, se cruzan los `Confirm`, se obtiene un `Pong` y un
-  fotograma JPEG por el canal directo. Última ejecución: **pasa** (JPEG de ~270 KB por QUIC).
+- `rd-proto`: Ping/Pong, `RequestKeyframe`, `VideoPatch` y rechazo de longitudes inválidas.
+- `rd-agent` e2e (`--ignored`, requiere escritorio): tras verificar el vídeo por relay,
+  ofrece un candidato QUIC falso (rechazado; el relay sigue), luego el legítimo (se cruzan
+  los `Confirm`, `Pong` y vídeo por QUIC) y comprueba el cierre coordinado al terminar.
+  Última ejecución: **pasa**.
 - `cargo clippy --workspace --all-targets -- -D warnings`: sin avisos.
 
 ## Limitaciones y pendientes
@@ -84,11 +99,14 @@ depende de que los relojes de ambos equipos estén sincronizados.
    es intercambiar candidatos ICE y usar QUIC con perforación de NAT o WebRTC.
 2. **Un único candidato** (la IP local principal). No se prueban varias interfaces a la vez; si
    el equipo tiene varias redes puede ofrecerse la que no toca.
-3. **Sin reintento**: si el directo falla al inicio no se vuelve a intentar en esa sesión; si se
-   cae a mitad se sigue por el relay y tampoco se reintenta.
+3. **Sin reintento automático**: el cliente ofrece un único candidato y no reintenta; el
+   agente sí admite un intento nuevo si el anterior terminó (la e2e encadena un intento
+   falso y luego el legítimo). Si el directo se cae a mitad se sigue por el relay.
 4. **Vídeo**: la captura DXGI ya está integrada (ver [FASE4.md](FASE4.md)) y existe la pila
    H.264 con reserva JPEG; el H.264 por hardware (NVENC) aún no codifica desde memoria del
-   sistema, por lo que el vídeo por defecto sigue siendo JPEG.
+   sistema. El vídeo por defecto es JPEG con parches por rectángulos sucios (Bloque B).
 5. La tasa de envío de vídeo es fija (`RD_FPS`); sin control de congestión propio específico
    para vídeo (QUIC aporta el suyo a nivel de transporte).
-6. Fuzzing y auditoría externa siguen pendientes (ver `docs/FASE2.md`).
+6. **Fuzzing**: runner nativo ejecutado en Windows y objetivos de `cargo-fuzz` en CI
+   (ver [BLOQUE_D.md](BLOQUE_D.md)); el job de libFuzzer aún no se ha ejecutado. La
+   **auditoría externa** sigue pendiente.

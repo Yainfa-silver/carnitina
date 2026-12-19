@@ -1,7 +1,7 @@
 //! Integración con Windows: diálogo modal, atajo de emergencia e indicador visible.
 //!
-//! Este módulo concentra las llamadas `unsafe` a la API de Win32 del agente.
-#![allow(unsafe_code)]
+//! Este módulo concentra las llamadas `unsafe` a la API de Win32 del agente. El
+//! permiso `allow(unsafe_code)` se concede función a función, no al módulo entero.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Diálogo Sí/No siempre encima. Cualquier otra respuesta (No, cerrar) equivale a denegar.
+#[allow(unsafe_code)]
 pub fn ask_yes_no(title: &str, text: &str) -> bool {
     let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -40,6 +41,7 @@ const KILL_HOTKEY_ID: i32 = 0x5244;
 
 /// Registra Ctrl+Alt+F12 como atajo global de desconexión de emergencia.
 /// Cada pulsación envía `()` por el canal.
+#[allow(unsafe_code)]
 pub fn spawn_kill_hotkey(tx: UnboundedSender<()>) {
     let _ = std::thread::Builder::new()
         .name("rd-hotkey".into())
@@ -68,6 +70,11 @@ static INDICATOR_HWND: AtomicIsize = AtomicIsize::new(0);
 static INDICATOR_CLOSING: AtomicBool = AtomicBool::new(false);
 static INDICATOR_CONTROL: AtomicBool = AtomicBool::new(true);
 
+// SAFETY: callback `WNDPROC` invocado por Windows en el hilo que creó la ventana;
+// `hwnd` es la ventana de este proceso y `msg`/`wparam`/`lparam` siguen el contrato
+// del mensaje. Todas las llamadas Win32 usan handles obtenidos aquí y válidos
+// durante el mensaje; los punteros a texto apuntan a `Vec<u16>` local vivos.
+#[allow(unsafe_code)]
 unsafe extern "system" fn indicator_proc(
     hwnd: HWND,
     msg: u32,
@@ -112,6 +119,7 @@ pub struct ControlIndicator {
 }
 
 impl ControlIndicator {
+    #[allow(unsafe_code)]
     pub fn show(control: bool) -> Option<Self> {
         INDICATOR_CLOSING.store(false, Ordering::SeqCst);
         INDICATOR_CONTROL.store(control, Ordering::SeqCst);
@@ -186,6 +194,7 @@ impl ControlIndicator {
 }
 
 impl Drop for ControlIndicator {
+    #[allow(unsafe_code)]
     fn drop(&mut self) {
         // Marcar el cierre antes de leer el HWND evita la carrera con el hilo
         // creador: o bien el hilo aún no ha entrado en el bucle y sale solo, o

@@ -218,6 +218,14 @@ desarrollador.
 - **B.6 (C4) Validar la heurística de puntero.** Medir con una prueba de escritorio real que solo se
   omiten los movimientos de ratón; documentar la condición.
 
+> **Estado Bloque C: completado (19/12/2026).** Candidatos directos restringidos en
+> servidor (misma IP observada o privada RFC 1918/ULA; pública ajena → `invalid_candidate`)
+> y revalidados en el agente (privada / IP del cliente declarada / loopback solo con
+> `RD_INSECURE_DEV=1`); `Listener::bind_on(ip)` liga solo la interfaz elegida (sin
+> `0.0.0.0`); `DirectLink`/`DirectState` abortan su tarea al terminar la sesión (cierre
+> QUIC inmediato); probado que un QUIC falso no completa el `Confirm` y el relay sigue.
+> Protocolo v7 (`DirectCandidate.client_ip`). Detalle en [BLOQUE_C.md](BLOQUE_C.md).
+
 **Bloque C: seguridad del canal directo (2 días)**
 
 - **C.1 (D2) Restringir candidatos.** El servidor reenvía el candidato solo si la IP del candidato
@@ -228,6 +236,23 @@ desarrollador.
 - **C.3 (D5) Cierre coordinado:** al terminar la sesión WS se cierra el canal directo de inmediato.
 - **C.4 (D3) Documentar y probar la degradación:** prueba de que un servidor QUIC falso no completa
   el `Confirm` y la sesión continúa por relay sin fugar de claves.
+
+> **Estado Bloque D (19/12/2026): parcialmente completado.**
+> - D.1: 4 objetivos `cargo-fuzz` (incl. `h264_decode` y `direct_frame`) y runner nativo
+>   de mutación; campaña local de 120 s por objetivo: 1 243 426 816 ejecuciones, 0 pánicos.
+>   `cargo fuzz run` no funciona en Windows (sin WSL/Docker): libFuzzer 1 h/objetivo queda
+>   en `.github/workflows/fuzz-nightly.yml`, **aún no ejecutado**.
+> - D.2: `cargo audit` encontró RUSTSEC-2026-0620 en `curve25519-dalek 4.1.3`; corregido
+>   subiendo `ed25519-dalek`/`x25519-dalek` a 3.0.0 (`curve25519-dalek 5.1.0`) y usando
+>   `getrandom` 0.4. `cargo audit` y `cargo deny check` en verde (2 avisos informativos de
+>   crates sin mantenimiento en egui; documentados).
+> - D.3: `ci.yml` (Linux tests+clippy, Windows clippy+tests, supply-chain, fuzz smoke) y
+>   `fuzz-nightly.yml` (1 h/objetivo) creados; no ejecutados en GitHub desde aquí.
+> - D.4: FASE2/FASE3/FASE4 corregidas; recuento actual 105 pruebas (+4 ignoradas).
+> - D.5: `unsafe` revisado, `SAFETY` completo y lint `undocumented_unsafe_blocks = "deny"`;
+>   DPAPI con guarda de puntero nulo.
+> - D.6: checklist en `docs/PRUEBA_MANUAL.md`; **pendiente** (requiere dos equipos).
+> Detalle en [BLOQUE_D.md](BLOQUE_D.md).
 
 **Bloque D: calidad y verificación (2–3 días)**
 

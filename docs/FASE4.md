@@ -1,5 +1,11 @@
 # Captura DXGI y códec H.264
 
+> **Nota de estado (19/12/2026).** Esta fase introdujo el protocolo **v4**; el actual es
+> **v7**. El Bloque B (ver [BLOQUE_B.md](BLOQUE_B.md)) resolvió después las copias de
+> captura, los rectángulos sucios, la petición de fotograma clave y los hilos de
+> captura/codificación/decodificación. Lo que sigue describe la Fase 4 y las
+> correcciones se indican donde aplica.
+
 Bloque siguiente tras el canal directo P2P: reducir el coste de captura/codificación.
 Estado: **DXGI Desktop Duplication operativo**; **pila H.264 (Media Foundation) operativa
 por software**; **H.264 por hardware (NVENC) detectado y configurado pero aún no funcional**.
@@ -15,8 +21,9 @@ por software**; **H.264 por hardware (NVENC) detectado y configurado pero aún n
   solo mueven el puntero se ignoran (antes, con xcap, se enviaban 20 fps siempre).
 - Si el escritorio lleva 2 s sin cambiar se reenvía el último fotograma (refresco para
   recuperación de decodificadores y para no dejar la sesión sin imagen).
-- Imagen B8G8R8A8 de DXGI convertida a RGBA fila a fila; textura staging reutilizada;
-  búfer en `Arc` para reenviar sin copias.
+- Imagen B8G8R8A8 de DXGI convertida a RGBA en un único búfer reutilizado y compartido
+  con `Arc` (sin copias por fotograma desde el Bloque B; antes se convertía a un búfer y
+  se clonaba), y solo en la región sucia.
 - `DXGI_ERROR_ACCESS_LOST` / dispositivo perdido se convierten en `CaptureError::Lost`:
   el hilo de captura cierra la fuente, espera 200 ms y la recrea (cambio de resolución,
   UAC, bloqueo de sesión, etc.).
@@ -40,8 +47,9 @@ por software**; **H.264 por hardware (NVENC) detectado y configurado pero aún n
 
 ### Integración
 
-- **Protocolo v4**: `ChannelFrame::VideoH264 { width, height, timestamp_us, keyframe, data }`
-  (tipo 6). El JPEG existente (`ChannelFrame::Video`) se mantiene.
+- **Protocolo v4 en esta fase** (actual **v7**): `ChannelFrame::VideoH264 { width, height,
+  timestamp_us, keyframe, data }` (tipo 6). El JPEG existente (`ChannelFrame::Video`) se
+  mantiene; el Bloque B añadió `VideoPatch` y `RequestKeyframe`.
 - **Agente** (`RD_VIDEO`):
   - `auto` (por defecto): H.264 solo si el MFT es por hardware. Si el primer fotograma
     falla al codificar (caso actual del NVENC), se cambia a JPEG automáticamente **sin
@@ -54,18 +62,21 @@ por software**; **H.264 por hardware (NVENC) detectado y configurado pero aún n
 
 ## Verificación
 
-- `cargo test --workspace`: todas las pruebas pasan. `rd-media` añade 4 pruebas:
-  conversión de color, detección de NAL, extracción de SPS/PPS y roundtrip real
-  H.264 (codificar 45 paquetes con el MFT software de Microsoft y decodificar).
+- `cargo test --workspace`: todas las pruebas pasan. `rd-media` tiene **5 pruebas**:
+  conversión de color (2), detección de NAL y extracción de SPS/PPS, roundtrip real
+  H.264 (45 paquetes con el MFT software de Microsoft) y cambio de resolución a mitad
+  de flujo (Bloque B). Recuento total actual en [BLOQUE_D.md](BLOQUE_D.md).
 - `cargo clippy --workspace --all-targets -- -D warnings`: sin avisos.
 - `cargo build --release --workspace`: correcto.
 - Prueba DXGI real (`cargo test -p rd-agent --lib capture::dxgi -- --ignored --nocapture`):
-  fotograma inicial 2560×1440 capturado y varias lecturas posteriores sin error.
+  fotograma inicial 2560×1440 y lecturas posteriores con rectángulos sucios reales
+  (verificado tras el Bloque B).
 - e2e real (`cargo test -p rd-agent --test e2e -- --ignored --nocapture`): pasa con
-  captura DXGI activa, relay (2560×1440 JPEG ~205 KB) y canal directo QUIC
-  (`Pong` + vídeo directo). Los logs muestran: `captura: DXGI Desktop Duplication`,
-  `vídeo: H.264 codec=NVIDIA H.264 Encoder MFT hardware=true`, fallo al codificar,
-  cambio automático a JPEG y vídeo funcionando.
+  captura DXGI activa, relay (2560×1440 JPEG), intento QUIC falso rechazado, canal
+  directo QUIC (`Pong` + vídeo directo) y cierre coordinado (ampliado en Bloques B y C).
+  Los logs muestran: `captura: DXGI Desktop Duplication`, `vídeo: H.264
+  codec=NVIDIA H.264 Encoder MFT hardware=true`, fallo al codificar, cambio automático
+  a JPEG y vídeo funcionando.
 
 ## Métricas del códec software (contexto para entender la política `auto`)
 
@@ -89,8 +100,8 @@ escritorio remoto interactivo. Por eso `auto` no lo usa.
 2. Mientras tanto el vídeo real sigue siendo **JPEG por software**; el módulo H.264
    existe, está probado en software y el cliente ya lo decodifica.
 3. **DXGI**:
-   - Rectángulos sucios (`GetFrameDirtyRects`) no se consultan; se codifica el fotograma
-     completo cuando hay cualquier cambio.
+   - Rectángulos sucios (`GetFrameDirtyRects`/`GetFrameMoveRects`): **resuelto en el
+     Bloque B** (se consultan, se codifica la región sucia como parche JPEG).
    - Monitores rotados no soportados (se cae a GDI).
    - Un solo monitor (la primera salida adjunta al escritorio).
    - Sin HDR/color amplio; formato B8G8R8A8.
@@ -99,9 +110,12 @@ escritorio remoto interactivo. Por eso `auto` no lo usa.
    - El refresco de 2 s reenvía el fotograma completo (coste de ancho de banda con
      pantalla estática); cuando el códec sea H.264 convendrá un fotograma clave periódico.
 4. **H.264**: sin negociación de códec por sesión (el agente decide; el cliente acepta
-   ambos); sin control de congestión específico; sin petición de fotograma clave del
-   cliente. El decodificador de hardware (NVDEC) no se usa (se prefiere el software,
-   que funciona sin dispositivo D3D).
-5. **Protocolo v4**: incompatible con agentes/clientes de fases anteriores.
-6. Sigue pendiente lo de fases previas: fuzzing, auditoría externa, actualizador,
-   ICE/STUN para internet.
+   ambos); sin control de congestión específico. La **petición de fotograma clave del
+   cliente** (`RequestKeyframe`) se añadió en el Bloque B. El decodificador de hardware
+   (NVDEC) no se usa (se prefiere el software, que funciona sin dispositivo D3D). Los
+   parches JPEG no aplican a H.264 (sin ROI).
+5. **Protocolo v4 en esta fase**, actual **v7** (incompatible con agentes/clientes de
+   fases anteriores).
+6. Lo de fases previas: fuzzing y auditoría de dependencias hechos en el Bloque D
+   ([BLOQUE_D.md](BLOQUE_D.md)); siguen pendientes la ejecución de libFuzzer en CI, la
+   auditoría externa, el actualizador y ICE/STUN/TURN para internet.

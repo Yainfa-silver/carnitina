@@ -12,10 +12,8 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use sha2::{Digest, Sha256};
-use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CryptoError {
@@ -37,9 +35,14 @@ pub fn is_valid_key_hex(s: &str) -> bool {
     parse_32(s).is_ok()
 }
 
+/// Rellena `buf` con entropía del sistema operativo (`getrandom`).
+fn fill_random(buf: &mut [u8]) {
+    getrandom::fill(buf).expect("no hay entropía del sistema disponible (getrandom)");
+}
+
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    OsRng.fill_bytes(&mut buf);
+    fill_random(&mut buf);
     hex::encode(buf)
 }
 
@@ -47,7 +50,8 @@ pub fn random_hex(bytes: usize) -> String {
 pub fn random_code(digits: u32) -> String {
     assert!((1..=9).contains(&digits));
     let modulus = 10u32.pow(digits);
-    format!("{:0width$}", OsRng.next_u32() % modulus, width = digits as usize)
+    let value = getrandom::u32().expect("no hay entropía del sistema disponible (getrandom)");
+    format!("{:0width$}", value % modulus, width = digits as usize)
 }
 
 /// Identidad estática de un dispositivo o cliente. La clave pública es la identidad;
@@ -59,9 +63,11 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Self {
-        Self {
-            signing: SigningKey::generate(&mut OsRng),
-        }
+        let mut seed = [0u8; 32];
+        fill_random(&mut seed);
+        let signing = SigningKey::from_bytes(&seed);
+        seed.fill(0);
+        Self { signing }
     }
 
     pub fn from_seed_hex(seed_hex: &str) -> Result<Self, CryptoError> {
@@ -113,7 +119,9 @@ pub fn verify_hex(public_key_hex: &str, message: &[u8], signature_hex: &str) -> 
 
 /// Par de claves efímero para el acuerdo de claves de una sesión.
 pub struct Ephemeral {
-    secret: EphemeralSecret,
+    /// Secreto X25519 de un solo uso (se genera con el sistema operativo y se
+    /// consume al derivar las claves; `StaticSecret` se borra al soltarse).
+    secret: StaticSecret,
 }
 
 #[derive(Clone)]
@@ -124,9 +132,11 @@ pub struct SessionKeys {
 
 impl Ephemeral {
     pub fn generate() -> Self {
-        Self {
-            secret: EphemeralSecret::random_from_rng(OsRng),
-        }
+        let mut bytes = [0u8; 32];
+        fill_random(&mut bytes);
+        let secret = StaticSecret::from(bytes);
+        bytes.fill(0);
+        Self { secret }
     }
 
     pub fn public_hex(&self) -> String {

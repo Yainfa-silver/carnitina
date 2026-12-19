@@ -8,6 +8,9 @@ Aplicación de control remoto de escritorio con foco en latencia baja y segurida
 - Canal directo P2P (QUIC) y medición de RTT: [docs/FASE3.md](docs/FASE3.md)
 - Captura DXGI y códec H.264: [docs/FASE4.md](docs/FASE4.md)
 - Bloque B (rendimiento de vídeo: sin copias, hilos, parches JPEG): [docs/BLOQUE_B.md](docs/BLOQUE_B.md)
+- Bloque C (seguridad del canal directo): [docs/BLOQUE_C.md](docs/BLOQUE_C.md)
+- Bloque D (calidad y verificación: fuzzing, auditoría de dependencias, CI, unsafe): [docs/BLOQUE_D.md](docs/BLOQUE_D.md)
+- Checklist de prueba manual en dos equipos: [docs/PRUEBA_MANUAL.md](docs/PRUEBA_MANUAL.md)
 - Modelo de amenazas: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 - Publicación firmada: [docs/RELEASE.md](docs/RELEASE.md)
 - Política de seguridad: [SECURITY.md](SECURITY.md)
@@ -36,7 +39,9 @@ crates/
 ├── server/    Señalización + relay cifrado (axum + TLS 1.3); límites y alertas
 │   └── src/bin/gen_dev_cert.rs   Certificado autofirmado de desarrollo
 └── client/    Viewer de escritorio (eframe/egui)
-fuzz/          Harness de cargo-fuzz (no forma parte del workspace)
+fuzz/          Objetivos cargo-fuzz + runner nativo de mutación (crate aparte)
+.github/       CI (tests, clippy, cargo-audit/deny, fuzzing rápido y nocturno)
+deny.toml      Política de dependencias de cargo-deny
 ```
 
 ## Requisitos
@@ -128,7 +133,9 @@ cargo run -p rd-agent -- identity             # muestra el ID de este equipo
 
 ```powershell
 cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo audit          # vulnerabilidades conocidas (0)
+cargo deny check     # avisos, licencias, bans y fuentes (ver deny.toml)
 ```
 
 Pruebas con escritorio real (requieren sesión gráfica interactiva):
@@ -138,20 +145,33 @@ cargo test -p rd-agent --lib capture::dxgi -- --ignored --nocapture
 cargo test -p rd-agent --test e2e -- --ignored --nocapture
 ```
 
-Estado del vídeo: captura DXGI activa por defecto; H.264 por hardware (NVENC) aún no
-codifica desde memoria del sistema (ver [docs/FASE4.md](docs/FASE4.md)), así que `auto`
+Estado del vídeo: captura DXGI activa por defecto con parches JPEG por rectángulos
+sucios; H.264 por hardware (NVENC) aún no codifica desde memoria del sistema (ver
+[docs/FASE4.md](docs/FASE4.md) y [docs/BLOQUE_B.md](docs/BLOQUE_B.md)), así que `auto`
 sigue usando JPEG; `RD_VIDEO=h264` permite probar el códec software (latencia alta).
 
-Fuzzing (requiere Linux o WSL con nightly):
+Fuzzing:
+
+```powershell
+# Runner nativo de mutación (Windows/Linux; corpus en fuzz/native-corpus):
+cd fuzz
+cargo run --release --bin native_fuzz -- channel_frame 120
+cargo test --lib      # prueba de semillas del harness
+```
 
 ```bash
+# libFuzzer guiado por cobertura (Linux/macOS; en CI Ubuntu):
 cargo install cargo-fuzz
-cd fuzz && cargo fuzz run channel_frame
+cd fuzz && ./fuzz.sh 3600   # 1 hora por objetivo (4 objetivos)
 ```
+
+Detalle del estado de calidad (fuzzing, auditoría de dependencias, CI, revisión de
+`unsafe` y checklist manual pendiente en dos equipos): [docs/BLOQUE_D.md](docs/BLOQUE_D.md).
 
 ## Principios
 
 - **Denegar por defecto**: permisos vacíos, consentimiento «No» por defecto, `PermissionGuard`.
 - **Cifrado extremo a extremo** con claves efímeras firmadas por ambos extremos.
 - **Sin puertos entrantes en el agente**.
-- **Sin `unsafe`** fuera de Win32 y DPAPI, con `SAFETY` documentado.
+- **Sin `unsafe`** fuera de Win32/DPAPI/DXGI/Media Foundation; cada bloque `unsafe` lleva
+  su comentario `SAFETY` y el lint `undocumented_unsafe_blocks` está en `deny`.

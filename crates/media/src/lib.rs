@@ -6,6 +6,7 @@
 //!   hay ninguno disponible cae al codificador por software de Microsoft.
 
 pub mod color;
+pub mod h264_parse;
 
 #[cfg(windows)]
 pub mod h264;

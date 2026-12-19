@@ -71,9 +71,10 @@ pub type PlatformInjector = win::WindowsInjector;
 #[cfg(not(windows))]
 pub type PlatformInjector = NullInjector;
 
-// Este módulo es la única parte del agente que llama a SendInput.
+// Este módulo es la única parte del agente que llama a SendInput. El permiso
+// `allow(unsafe_code)` se concede a la función que llama y a la prueba que lee
+// la unión de `INPUT`, no al módulo entero.
 #[cfg(windows)]
-#[allow(unsafe_code)]
 pub mod win {
     use super::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -190,6 +191,7 @@ pub mod win {
     }
 
     impl InputInjector for WindowsInjector {
+        #[allow(unsafe_code)]
         fn inject(&mut self, event: &InputEvent) -> Result<(), InputError> {
             let inputs = to_inputs(event);
             if inputs.is_empty() {
@@ -219,6 +221,7 @@ pub mod win {
         }
 
         #[test]
+        #[allow(unsafe_code)]
         fn tecla_usa_scan_code_y_keyup() {
             let inputs = to_inputs(&InputEvent::Key {
                 scan_code: 30,
@@ -226,6 +229,8 @@ pub mod win {
                 pressed: false,
             });
             assert_eq!(inputs.len(), 1);
+            // SAFETY: `to_inputs` para `Key` rellena la variante `ki` de la unión
+            // `INPUT_0`; leer esa variante es válida y la estructura es local.
             let ki = unsafe { inputs[0].Anonymous.ki };
             assert_eq!(ki.wScan, 30);
             assert!(ki.dwFlags.contains(KEYEVENTF_KEYUP));

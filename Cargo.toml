@@ -43,3 +43,7 @@ hex = "0.4"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Exige un comentario `SAFETY:` en cada bloque `unsafe` explícito.
+undocumented_unsafe_blocks = "deny"

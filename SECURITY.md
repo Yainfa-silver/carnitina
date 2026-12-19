@@ -21,10 +21,17 @@ Respuesta inicial en un máximo de 72 horas.
 - **Auditoría**: registros con cadena de hashes en el servidor y en el agente, con alertas.
 - **Claves en reposo**: DPAPI en Windows.
 - **Sin puertos entrantes en el agente**: todas sus conexiones son salientes.
-- **Sin `unsafe`** fuera de los módulos Win32 y DPAPI, documentados con `SAFETY`.
+- **Sin `unsafe`** fuera de los módulos Win32, DPAPI, DXGI y Media Foundation; cada bloque
+  `unsafe` explícito lleva comentario `SAFETY` y el lint `undocumented_unsafe_blocks`
+  está en `deny` (ver [docs/BLOQUE_D.md](docs/BLOQUE_D.md)).
+- **Dependencias**: `cargo audit` sin vulnerabilidades y `cargo deny check` en verde;
+  fuzzing nativo ejecutado y objetivos de libFuzzer en CI (1 h por objetivo, pendiente de
+  ejecutar en GitHub).
 
 ## Estado
 
-La Fase 2 está implementada y probada, pero **no ha pasado auditoría externa**.
-Ver [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) y [docs/FASE2.md](docs/FASE2.md) para riesgos residuales y pendientes.
+La Fase 2 y los Bloques A–D están implementados y probados (105 pruebas + 4 de escritorio,
+fuzzing nativo y auditoría de dependencias), pero **no ha pasado auditoría externa ni la
+prueba manual en dos equipos**. Ver [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md),
+[docs/BLOQUE_D.md](docs/BLOQUE_D.md) y [docs/PRUEBA_MANUAL.md](docs/PRUEBA_MANUAL.md).
 No usar en entornos de producción hasta completar la auditoría.

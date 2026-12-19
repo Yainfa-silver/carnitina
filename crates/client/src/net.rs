@@ -96,6 +96,16 @@ enum DirectCmd {
 struct DirectLink {
     cmd_tx: mpsc::UnboundedSender<DirectCmd>,
     active: Arc<AtomicBool>,
+    /// Tarea del listener/canal directo. Al soltar el enlace (fin de sesión,
+    /// desconexión, error…) se aborta de inmediato: el listener y la conexión
+    /// QUIC se cierran sin esperar al timeout de inactividad.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DirectLink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Último Ping enviado y cuándo, para calcular el RTT al recibir su Pong.
@@ -556,9 +566,12 @@ async fn session_inner(
     // Si el agente no logra conectar, la sesión sigue por el relay sin interrupción.
     let pending_ping: PendingPing = Arc::new(Mutex::new(None));
     let mut direct: Option<DirectLink> = None;
-    if let Ok(listener) = Listener::bind() {
-        if let Some(ip) = rd_net::direct::local_ip_for(server_url).await {
-            let candidate = format!("{ip}:{}", listener.port());
+    // C.2: el listener QUIC se liga solo a la IP local de la interfaz hacia el
+    // servidor, nunca a 0.0.0.0. El candidato se formatea como SocketAddr para
+    // que IPv6 quede entre corchetes (`[fd00::1]:puerto`).
+    if let Some(ip) = rd_net::direct::local_ip_for(server_url).await {
+        if let Ok(listener) = Listener::bind_on(ip) {
+            let candidate = std::net::SocketAddr::new(ip, listener.port()).to_string();
             if send_json(
                 &mut ws,
                 &SignalMessage::DirectOffer {
@@ -571,7 +584,7 @@ async fn session_inner(
             {
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DirectCmd>();
                 let active = Arc::new(AtomicBool::new(false));
-                tokio::spawn(direct_accept_task(
+                let task = tokio::spawn(direct_accept_task(
                     listener,
                     keys.derive_subkeys("direct"),
                     direct_aad(&session_id),
@@ -581,7 +594,11 @@ async fn session_inner(
                     events.clone(),
                     ctx.clone(),
                 ));
-                direct = Some(DirectLink { cmd_tx, active });
+                direct = Some(DirectLink {
+                    cmd_tx,
+                    active,
+                    task,
+                });
             }
         }
     }

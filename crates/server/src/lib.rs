@@ -137,6 +137,26 @@ fn short(s: &str) -> &str {
     &s[..s.len().min(16)]
 }
 
+/// Política del servidor para reenviar un candidato directo ofrecido por un cliente
+/// observado en `observed_ip`:
+/// - la misma IP observada (incluido loopback en desarrollo) vale;
+/// - una IP privada de red local vale aunque la observada sea pública (caso NAT: el
+///   cliente ofrece su IP de LAN y el servidor solo ve la pública);
+/// - una IP pública distinta de la observada se rechaza (evita que un cliente haga
+///   que el agente envíe tráfico QUIC a terceros).
+fn direct_candidate_allowed(candidate: IpAddr, observed_ip: IpAddr) -> bool {
+    if candidate.is_unspecified() || candidate.is_multicast() {
+        return false;
+    }
+    if candidate == observed_ip {
+        return true;
+    }
+    if candidate.is_loopback() {
+        return false;
+    }
+    rd_net::direct::is_private_candidate(candidate)
+}
+
 impl Inner {
     fn audit(&self, kind: &str, data: Value) {
         if let Some(log) = &self.audit {
@@ -631,8 +651,15 @@ impl Inner {
         );
     }
 
-    /// Reenvía al agente el candidato directo (`ip:puerto` UDP) ofrecido por el cliente
-    /// para una sesión activa. Solo se acepta del cliente de la sesión y con dirección válida.
+    /// El servidor reenvía al agente el candidato directo (`ip:puerto` UDP)
+    /// ofrecido por el cliente para una sesión activa.
+    ///
+    /// - Solo se acepta del cliente de la sesión activa.
+    /// - El candidato debe ser la IP observada del cliente, una IP privada de red
+    ///   local (caso NAT) o loopback si coincide con la observada (desarrollo).
+    ///   Una IP pública ajena se rechaza con `invalid_candidate`.
+    /// - Se añade al agente la IP observada del cliente para que él aplique su
+    ///   propia política (`rd_net::direct::agent_accepts_candidate`).
     fn on_direct_offer(&mut self, conn_id: u64, session_id: String, candidate: String) {
         let Some(s) = self.sessions.get(&session_id) else {
             return;
@@ -640,18 +667,32 @@ impl Inner {
         if !s.active || s.client != conn_id {
             self.audit(
                 "direct_offer_rejected",
-                json!({ "session_id": session_id, "ip": self.ip_of(conn_id).map(|i| i.to_string()) }),
+                json!({ "session_id": session_id, "ip": self.ip_of(conn_id).map(|i| i.to_string()), "reason": "no_es_el_cliente_de_la_sesion" }),
             );
             return;
         }
         let agent_conn = s.agent;
+        let Some(observed_ip) = self.ip_of(conn_id) else {
+            self.error(conn_id, "invalid_candidate", "candidato directo no válido");
+            return;
+        };
         let parsed = candidate.parse::<std::net::SocketAddr>();
         let Ok(addr) = parsed else {
             self.error(conn_id, "invalid_candidate", "candidato directo no válido");
             return;
         };
-        if addr.port() == 0 {
-            self.error(conn_id, "invalid_candidate", "candidato directo no válido");
+        if addr.port() == 0 || !direct_candidate_allowed(addr.ip(), observed_ip) {
+            self.audit(
+                "direct_offer_rejected",
+                json!({
+                    "session_id": session_id,
+                    "ip": observed_ip.to_string(),
+                    "candidate_ip": addr.ip().to_string(),
+                    "port": addr.port(),
+                    "reason": "candidate_no_permitido",
+                }),
+            );
+            self.error(conn_id, "invalid_candidate", "candidato directo no permitido");
             return;
         }
         self.send(
@@ -659,6 +700,7 @@ impl Inner {
             &SignalMessage::DirectCandidate {
                 session_id,
                 candidate: addr.to_string(),
+                client_ip: observed_ip.to_string(),
             },
         );
     }
@@ -1109,6 +1151,47 @@ mod tests {
         assert_eq!(sanitize_name("  "), "sin-nombre");
         assert_eq!(sanitize_name(" pc\nmalo "), "pcmalo");
         assert!(sanitize_name(&"a".repeat(200)).chars().count() <= MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn politica_de_candidatos_directos() {
+        let observed_public: IpAddr = "203.0.113.10".parse().unwrap();
+        let observed_loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        // Misma IP observada: vale (incluido loopback de desarrollo).
+        assert!(direct_candidate_allowed(observed_public, observed_public));
+        assert!(direct_candidate_allowed(observed_loopback, observed_loopback));
+        // Privadas de LAN: valen aunque lo observado sea pública (NAT).
+        for c in ["10.0.0.8", "172.16.4.2", "172.31.255.1", "192.168.0.10", "fd12::1"] {
+            let c: IpAddr = c.parse().unwrap();
+            assert!(direct_candidate_allowed(c, observed_public), "{c}");
+        }
+        // Pública ajena: rechazada (el caso que pide el plan).
+        assert!(!direct_candidate_allowed(
+            "8.8.8.8".parse().unwrap(),
+            observed_public
+        ));
+        assert!(!direct_candidate_allowed(
+            "203.0.113.11".parse().unwrap(),
+            observed_public
+        ));
+        // Loopback con observada pública: rechazado.
+        assert!(!direct_candidate_allowed(
+            "127.0.0.1".parse().unwrap(),
+            observed_public
+        ));
+        // No especificadas / multicast / rangos no privados.
+        assert!(!direct_candidate_allowed(
+            "0.0.0.0".parse().unwrap(),
+            observed_public
+        ));
+        assert!(!direct_candidate_allowed(
+            "224.0.0.1".parse().unwrap(),
+            observed_public
+        ));
+        assert!(!direct_candidate_allowed(
+            "169.254.1.1".parse().unwrap(),
+            observed_public
+        ));
     }
 
     #[test]

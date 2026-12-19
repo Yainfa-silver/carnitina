@@ -271,9 +271,68 @@ async fn agente_real_empareja_y_transmite_video() {
         video.0, video.1, video.2, video.3
     );
 
+    // 7b. C.4: un extremo QUIC falso no puede completar el Confirm (no conoce las
+    // subclaves de sesión); el agente cierra ese intento y el relay sigue mandando
+    // vídeo. Después se intenta el canal directo legítimo.
+    let localhost: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+    let fake_listener =
+        rd_net::direct::Listener::bind_on(localhost).expect("listener QUIC falso");
+    let fake_candidate =
+        std::net::SocketAddr::new(localhost, fake_listener.port()).to_string();
+    send(
+        &mut ws,
+        &SignalMessage::DirectOffer {
+            session_id: session_id.clone(),
+            candidate: fake_candidate,
+        },
+    )
+    .await;
+    let fake_conn = tokio::time::timeout(Duration::from_secs(15), fake_listener.accept())
+        .await
+        .expect("el agente no intentó conectar al listener falso")
+        .expect("conexión al listener falso rechazada");
+    // El agente envía primero su Confirm cifrado; el falso no puede abrirlo.
+    let mut fake_recv = fake_conn.accept_recv().await.unwrap();
+    let agent_confirm_ct = fake_recv.recv().await.unwrap();
+    assert_ne!(
+        agent_confirm_ct,
+        ChannelFrame::Confirm.encode(),
+        "el Confirm debe viajar cifrado, nunca en claro"
+    );
+    assert!(
+        agent_confirm_ct.len() >= 16,
+        "el Confirm cifrado debe incluir el tag de autenticación"
+    );
+    // El falso no tiene las subclaves: envía basura; el agente debe rechazarla y cerrar.
+    let mut fake_send = fake_conn.open_send().await.unwrap();
+    fake_send.send(&[0xAB; 48]).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(3), fake_recv.recv()).await;
+    assert!(
+        matches!(closed, Ok(Err(_))),
+        "el agente debió cerrar el canal directo falso tras un Confirm inválido: {closed:?}"
+    );
+    // El relay sigue entregando vídeo sellado mientras tanto.
+    let relay_after_fake = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let data = recv_binary(&mut ws).await;
+            let plain = channel.open(&data).expect("descifrado del relay tras el intento falso");
+            if describe_video(&ChannelFrame::decode(&plain).unwrap()).is_some() {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(relay_after_fake.is_ok(), "el relay dejó de entregar vídeo tras el intento directo falso");
+    println!("intento directo falso rechazado; el relay sigue entregando vídeo");
+    // Dar tiempo a que el bucle del agente procese el cierre del intento falso
+    // antes de ofrecer el candidato legítimo.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(fake_listener);
+    drop(fake_conn);
+
     // 7. Canal directo P2P (QUIC sobre UDP en loopback).
-    let listener = rd_net::direct::Listener::bind().expect("listener QUIC directo");
-    let candidate = format!("127.0.0.1:{}", listener.port());
+    let listener = rd_net::direct::Listener::bind_on(localhost).expect("listener QUIC directo");
+    let candidate = std::net::SocketAddr::new(localhost, listener.port()).to_string();
     send(
         &mut ws,
         &SignalMessage::DirectOffer {
@@ -328,7 +387,8 @@ async fn agente_real_empareja_y_transmite_video() {
         "canal directo verificado: Pong y vídeo {direct_kind} de {direct_len} bytes por QUIC"
     );
 
-    // 8. Fin de sesión ordenado.
+    // 8. Fin de sesión ordenado y cierre coordinado del canal directo (C.3): al
+    // terminar la sesión WS, el agente debe cerrar el QUIC de inmediato, no por timeout.
     send(
         &mut ws,
         &SignalMessage::EndSession {
@@ -336,6 +396,24 @@ async fn agente_real_empareja_y_transmite_video() {
         },
     )
     .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_close = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, d_recv.recv()).await {
+            // Puede quedar algún fotograma ya en vuelo; se consume hasta el cierre.
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) => {
+                saw_close = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_close,
+        "el canal directo no se cerró de inmediato al terminar la sesión (C.3)"
+    );
+    println!("cierre coordinado verificado: el canal directo se cerró al terminar la sesión");
     let _ = child.kill().await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }

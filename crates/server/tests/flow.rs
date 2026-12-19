@@ -460,6 +460,57 @@ async fn flujo_completo_de_sesion_y_relay_cifrado() {
     let got_next = agent_channel.open(&recv_binary(&mut agent_ws).await).unwrap();
     assert_eq!(ChannelFrame::decode(&got_next).unwrap(), next);
 
+    // --- Candidatos directos (Bloque C) ---
+    // IP pública ajena: se rechaza con invalid_candidate y no llega nada al agente.
+    send(
+        &mut client_ws,
+        &SignalMessage::DirectOffer {
+            session_id: session_id.clone(),
+            candidate: "8.8.8.8:40000".into(),
+        },
+    )
+    .await;
+    match recv_msg(&mut client_ws).await {
+        SignalMessage::Error { code, .. } => assert_eq!(code, "invalid_candidate"),
+        other => panic!("se esperaba Error invalid_candidate, llegó {other:?}"),
+    }
+    // IP privada de LAN: se reenvía al agente junto con la IP observada del cliente.
+    send(
+        &mut client_ws,
+        &SignalMessage::DirectOffer {
+            session_id: session_id.clone(),
+            candidate: "192.168.1.50:40000".into(),
+        },
+    )
+    .await;
+    match recv_msg(&mut agent_ws).await {
+        SignalMessage::DirectCandidate {
+            session_id: sid,
+            candidate,
+            client_ip,
+        } => {
+            assert_eq!(sid, session_id);
+            assert_eq!(candidate, "192.168.1.50:40000");
+            assert_eq!(client_ip, "127.0.0.1");
+        }
+        other => panic!("se esperaba DirectCandidate, llegó {other:?}"),
+    }
+    // La misma IP observada (loopback en la prueba) también se admite.
+    send(
+        &mut client_ws,
+        &SignalMessage::DirectOffer {
+            session_id: session_id.clone(),
+            candidate: "127.0.0.1:41000".into(),
+        },
+    )
+    .await;
+    match recv_msg(&mut agent_ws).await {
+        SignalMessage::DirectCandidate { candidate, .. } => {
+            assert_eq!(candidate, "127.0.0.1:41000");
+        }
+        other => panic!("se esperaba DirectCandidate, llegó {other:?}"),
+    }
+
     // --- Fin de sesión desde el cliente ---
     send(
         &mut client_ws,

@@ -1,6 +1,8 @@
 //! Protección de datos locales con DPAPI (Windows). En otras plataformas el
 //! módulo no existe y `keystore` guarda la clave sin cifrar (solo desarrollo).
-#![allow(unsafe_code)]
+//!
+//! Único punto del crate que necesita `unsafe` (llamadas Win32 de DPAPI); el permiso
+//! se concede función a función, no a todo el módulo.
 
 use windows::core::w;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -17,6 +19,7 @@ pub enum DpapiError {
 }
 
 /// Cifra con la clave del usuario actual de Windows. Sin interacción (UI prohibida).
+#[allow(unsafe_code)]
 pub fn protect(data: &[u8]) -> Result<Vec<u8>, DpapiError> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -36,12 +39,18 @@ pub fn protect(data: &[u8]) -> Result<Vec<u8>, DpapiError> {
             &mut output,
         )
         .map_err(|_| DpapiError::Protect)?;
-        let copy = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+        // Un resultado vacío puede venir con `pbData` nulo: no se construye un slice.
+        let copy = if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        };
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
         Ok(copy)
     }
 }
 
+#[allow(unsafe_code)]
 pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, DpapiError> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: blob.len() as u32,
@@ -60,8 +69,13 @@ pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, DpapiError> {
             &mut output,
         )
         .map_err(|_| DpapiError::Unprotect)?;
-        let copy = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+        // Mismo caso límite que en `protect`: sin datos no se crea slice.
+        let copy = if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        };
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
         Ok(copy)
     }
 }

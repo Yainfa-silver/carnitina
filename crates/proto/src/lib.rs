@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 // Los mensajes que declaran la versión usan `serde(default)`: un par antiguo la
 // omite, se deserializa como 0 y el receptor lo rechaza con `version_incompatible`
@@ -148,6 +148,10 @@ pub enum SignalMessage {
     DirectCandidate {
         session_id: String,
         candidate: String,
+        /// IP del cliente observada por el servidor al ofrecer el candidato. El
+        /// agente solo admite candidatos públicos que coincidan con ella.
+        #[serde(default)]
+        client_ip: String,
     },
     Error {
         code: String,

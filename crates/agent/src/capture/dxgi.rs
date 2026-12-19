@@ -13,6 +13,10 @@
 //!   sucio si el cambio es local, u `dirty_rects` vacío si es completo.
 //! - `DXGI_ERROR_ACCESS_LOST` / dispositivo perdido se notifican como
 //!   `CaptureError::Lost` para que el hilo de captura recree la sesión.
+//!
+//! `unsafe` (módulo completo): todas las llamadas son a DXGI/D3D11/Win32 con
+//! objetos COM e handles creados y comprobados en este módulo, usados solo desde el
+//! hilo de captura; cada `unsafe` concreto lleva su comentario `SAFETY`.
 #![allow(unsafe_code)]
 
 use std::{
@@ -803,6 +807,8 @@ mod tests {
             // 0,75 s por ventana para no alcanzar el refresco completo de 2 s.
             while start.elapsed() < Duration::from_millis(750) {
                 if move_cursor {
+                    // SAFETY: mueve el cursor a coordenadas de escritorio válidas;
+                    // la prueba restaura la posición original al terminar.
                     unsafe {
                         let _ = SetCursorPos(origin.x + (i % 40), origin.y + ((i / 40) % 20));
                     }
@@ -818,11 +824,13 @@ mod tests {
         };
 
         let mut origin = POINT::default();
+        // SAFETY: `origin` es un POINT local válido que GetCursorPos escribe.
         unsafe {
             let _ = GetCursorPos(&mut origin);
         }
         let baseline = count_for(&mut capturer, false, origin);
         let moving = count_for(&mut capturer, true, origin);
+        // SAFETY: restaura el cursor a la posición leída antes de moverlo.
         unsafe {
             let _ = SetCursorPos(origin.x, origin.y);
         }

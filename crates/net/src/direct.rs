@@ -8,8 +8,6 @@
 //! - QUIC aporta entrega fiable, control de congestión y cifrado de transporte;
 //!   el contenido sigue yendo cifrado extremo a extremo con ChaCha20-Poly1305.
 
-#![allow(unsafe_code)]
-
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::Arc,
@@ -112,7 +110,9 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub fn bind() -> Result<Self, DirectError> {
+    /// Liga el listener QUIC a una única interfaz (`ip:0`), nunca a `0.0.0.0`.
+    /// El cliente ofrece después `SocketAddr::new(ip, port)` al agente.
+    pub fn bind_on(ip: IpAddr) -> Result<Self, DirectError> {
         let certified = rcgen::generate_simple_self_signed(vec!["rd-direct".to_string()])
             .map_err(|e| DirectError::Config(e.to_string()))?;
         let cert_der = certified.cert.der().clone();
@@ -133,12 +133,17 @@ impl Listener {
         if let Some(transport) = Arc::get_mut(&mut config.transport) {
             apply_transport(transport);
         }
-        let endpoint = quinn::Endpoint::server(config, SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let endpoint = quinn::Endpoint::server(config, SocketAddr::new(ip, 0))?;
         Ok(Self { endpoint })
     }
 
     pub fn port(&self) -> u16 {
         self.endpoint.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
+    /// IP a la que quedó ligado el listener (la interfaz elegida).
+    pub fn local_ip(&self) -> Option<IpAddr> {
+        self.endpoint.local_addr().ok().map(|a| a.ip())
     }
 
     /// Espera una conexión entrante (el agente que se conecta). No bloquea al resto
@@ -267,10 +272,7 @@ impl FramedRecv {
             .read_exact(&mut len)
             .await
             .map_err(|e| DirectError::Closed(e.to_string()))?;
-        let n = u32::from_be_bytes(len) as usize;
-        if n == 0 || n > MAX_FRAME_BYTES {
-            return Err(DirectError::Frame("longitud inválida".into()));
-        }
+        let n = frame_payload_len(len)?;
         let mut data = vec![0u8; n];
         self.recv
             .read_exact(&mut data)
@@ -278,6 +280,73 @@ impl FramedRecv {
             .map_err(|e| DirectError::Closed(e.to_string()))?;
         Ok(data)
     }
+}
+
+/// Valida la cabecera de longitud (4 bytes big-endian) de una trama del canal
+/// directo: `0` o más de `MAX_FRAME_BYTES` se rechazan.
+fn frame_payload_len(header: [u8; 4]) -> Result<usize, DirectError> {
+    let n = u32::from_be_bytes(header) as usize;
+    if n == 0 || n > MAX_FRAME_BYTES {
+        return Err(DirectError::Frame("longitud inválida".into()));
+    }
+    Ok(n)
+}
+
+/// Vista pura del parser de tramas del canal directo: dado un búfer con
+/// `prefijo u32 big-endian + carga`, devuelve la carga. La usan el harness de
+/// fuzzing (`direct_frame`) y las pruebas; el decoder de streams aplica la
+/// misma validación con `frame_payload_len`.
+pub fn parse_framed_frame(data: &[u8]) -> Result<&[u8], DirectError> {
+    if data.len() < 4 {
+        return Err(DirectError::Frame("cabecera de trama incompleta".into()));
+    }
+    let n = frame_payload_len([data[0], data[1], data[2], data[3]])?;
+    if data.len() < 4 + n {
+        return Err(DirectError::Frame("carga de trama incompleta".into()));
+    }
+    Ok(&data[4..4 + n])
+}
+
+/// IP de una red local privada: RFC 1918 en IPv4 (10/8, 172.16/12, 192.168/16)
+/// y ULA en IPv6 (`fc00::/7`). No incluye loopback, enlace local, no especificadas
+/// ni multicast.
+pub fn is_private_candidate(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_candidate(IpAddr::V4(v4));
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Decide si el agente acepta un candidato directo reenviado por el servidor:
+/// - IP privada de red local → sí (misma LAN);
+/// - loopback → solo con `allow_loopback` (modo desarrollo);
+/// - cualquier otra IP (pública) → solo si coincide con la IP del cliente que
+///   declaró el servidor en `client_ip`;
+/// - puerto 0, IP no especificada o multicast → no.
+pub fn agent_accepts_candidate(
+    addr: SocketAddr,
+    client_ip: Option<IpAddr>,
+    allow_loopback: bool,
+) -> bool {
+    let ip = addr.ip();
+    if addr.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    if is_private_candidate(ip) {
+        return true;
+    }
+    if ip.is_loopback() {
+        return allow_loopback;
+    }
+    client_ip == Some(ip)
 }
 
 /// IP local de la interfaz que se usaría para llegar al servidor de señalización.
@@ -304,7 +373,8 @@ mod tests {
 
     #[tokio::test]
     async fn conexion_directa_loopback_y_tramas_grandes() {
-        let listener = Listener::bind().unwrap();
+        let localhost = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let listener = Listener::bind_on(localhost).unwrap();
         let port = listener.port();
         assert_ne!(port, 0);
 
@@ -346,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn cerrar_no_deja_endpoints_vivos() {
         const N: usize = 50;
-        let listener = Listener::bind().unwrap();
+        let listener = Listener::bind_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap();
         let port = listener.port();
         let server = tokio::spawn(async move {
             for _ in 0..N {
@@ -375,6 +445,132 @@ mod tests {
                 .unwrap_or_else(|_| panic!("el endpoint {i} no quedó inactivo tras cerrar"));
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listener_se_liga_solo_a_la_ip_elegida() {
+        let localhost = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let listener = Listener::bind_on(localhost).unwrap();
+        assert_eq!(listener.local_ip(), Some(localhost));
+        assert_ne!(listener.port(), 0);
+    }
+
+    #[test]
+    fn parseo_de_trama_con_prefijo_de_longitud() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&4u32.to_be_bytes());
+        buf.extend_from_slice(b"hola");
+        buf.extend_from_slice(b"resto");
+        assert_eq!(parse_framed_frame(&buf).unwrap(), b"hola");
+        assert!(parse_framed_frame(&[0, 0, 0]).is_err());
+        assert!(parse_framed_frame(&[0, 0, 0, 0]).is_err());
+        assert!(parse_framed_frame(&[0, 0, 0, 5, 1, 2]).is_err());
+        assert!(parse_framed_frame(&[0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+    }
+
+    #[test]
+    fn valida_candidatos_del_agente() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let public_client: IpAddr = "203.0.113.10".parse().unwrap();
+        // Privadas (RFC 1918 / ULA): misma LAN, aunque el servidor vea una pública (NAT).
+        for c in [
+            "10.0.0.5:1",
+            "172.16.0.1:1",
+            "172.31.255.255:1",
+            "192.168.1.50:40000",
+            "[fd00::1]:40000",
+        ] {
+            assert!(
+                agent_accepts_candidate(c.parse().unwrap(), Some(public_client), false),
+                "{c} debería aceptarse como candidato de LAN"
+            );
+        }
+        // Públicas: solo si coinciden con la IP del cliente declarada por el servidor.
+        assert!(agent_accepts_candidate(
+            "203.0.113.10:40000".parse().unwrap(),
+            Some(public_client),
+            false
+        ));
+        assert!(!agent_accepts_candidate(
+            "8.8.8.8:40000".parse().unwrap(),
+            Some(public_client),
+            false
+        ));
+        assert!(!agent_accepts_candidate(
+            "203.0.113.19:40000".parse().unwrap(),
+            Some(public_client),
+            false
+        ));
+        assert!(!agent_accepts_candidate(
+            "203.0.113.10:40000".parse().unwrap(),
+            None,
+            false
+        ));
+        // Loopback: rechazado salvo modo desarrollo, aunque sea la IP declarada.
+        assert!(!agent_accepts_candidate(
+            "127.0.0.1:40000".parse().unwrap(),
+            Some(loopback),
+            false
+        ));
+        assert!(agent_accepts_candidate(
+            "127.0.0.1:40000".parse().unwrap(),
+            Some(loopback),
+            true
+        ));
+        // Fuera de rangos privados y casos no válidos.
+        assert!(is_private_candidate("192.168.1.50".parse().unwrap()));
+        assert!(!is_private_candidate("172.32.0.1".parse().unwrap()));
+        assert!(!is_private_candidate("192.0.2.1".parse().unwrap()));
+        assert!(!is_private_candidate("169.254.1.1".parse().unwrap()));
+        assert!(!is_private_candidate("127.0.0.1".parse().unwrap()));
+        assert!(!agent_accepts_candidate(
+            "0.0.0.0:40000".parse().unwrap(),
+            Some(public_client),
+            true
+        ));
+        assert!(!agent_accepts_candidate(
+            "224.0.0.1:40000".parse().unwrap(),
+            Some(public_client),
+            true
+        ));
+        assert!(!agent_accepts_candidate(
+            "192.168.1.50:0".parse().unwrap(),
+            Some(public_client),
+            true
+        ));
+    }
+
+    /// C.3: al abortar la tarea dueña de la conexión (fin de sesión), el otro
+    /// extremo ve el cierre de inmediato en lugar de esperar el timeout de inactividad.
+    #[tokio::test]
+    async fn abortar_tarea_duena_cierra_la_conexion_de_inmediato() {
+        let listener = Listener::bind_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap();
+        let port = listener.port();
+        let owner = tokio::spawn(async move {
+            let conn = DirectConn::dial(SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .unwrap();
+            let mut send = conn.open_send().await.unwrap();
+            send.send(b"hola").await.unwrap();
+            // Mantiene viva la conexión (y su endpoint) hasta que la aborten.
+            std::future::pending::<()>().await;
+            drop(send);
+            drop(conn);
+        });
+        let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("accept a tiempo")
+            .unwrap();
+        let mut recv = accepted.accept_recv().await.unwrap();
+        assert_eq!(recv.recv().await.unwrap(), b"hola");
+        owner.abort();
+        let _ = owner.await;
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(2), recv.recv())
+            .await
+            .expect("el canal no se cerró de inmediato tras abortar la tarea dueña");
+        assert!(res.is_err(), "recv debe fallar al cerrarse la conexión");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

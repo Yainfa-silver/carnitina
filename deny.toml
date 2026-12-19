@@ -1,0 +1,52 @@
+# Configuración de cargo-deny para el workspace Remote Desktop.
+# Ejecutar: cargo deny check
+
+[graph]
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "x86_64-unknown-linux-gnu" },
+]
+
+# Sin avisos de vulnerabilidad ni de no-mantenimiento en las dependencias
+# (cargo-audit sí muestra 2 avisos informativos de crates sin mantenimiento:
+# RUSTSEC-2024-0436 `paste` y RUSTSEC-2026-0192 `ttf-parser`, ambos de la pila de
+# UI egui y sin vulnerabilidad conocida; ver docs/BLOQUE_D.md).
+[advisories]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "OpenSSL",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "OFL-1.1",
+    "LicenseRef-UFL-1.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# Los crates del workspace son privados (publish = false) y no se publican.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Los crates internos del workspace se referencian solo por ruta (`rd-proto.workspace`),
+# que cargo interpreta como versión comodín; son privados y no se publican.
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
