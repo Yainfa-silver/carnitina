@@ -25,6 +25,13 @@ pub mod win {
 
     pub fn spawn_kill_hotkey(_tx: UnboundedSender<()>) {}
 
+    pub fn spawn_kill_hotkey_cancelable(
+        _tx: UnboundedSender<()>,
+        _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
+
     pub fn cursor_position() -> Option<(u16, u16, bool)> {
         None
     }

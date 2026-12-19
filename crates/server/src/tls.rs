@@ -51,41 +51,60 @@ pub fn acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, TlsSet
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
-/// Acepta conexiones TLS y sirve la aplicación. Cada conexión inserta su `ConnectInfo`
-/// para que los límites por IP funcionen también sobre TLS.
-pub async fn serve(listener: TcpListener, acceptor: TlsAcceptor, app: Router) -> std::io::Result<()> {
+/// Acepta conexiones TLS y sirve la aplicación hasta que `shutdown` termina.
+/// Al salir se deja de aceptar y se libera el puerto de escucha.
+pub async fn serve_with_shutdown<F>(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: Router,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    tokio::pin!(shutdown);
     loop {
-        let (tcp, peer) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                tracing::warn!("error al aceptar conexión: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            accepted = listener.accept() => {
+                let (tcp, peer) = match accepted {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        tracing::warn!("error al aceptar conexión: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let _ = tcp.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            tracing::debug!(%peer, "handshake TLS fallido: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!(%peer, "handshake TLS caducado");
+                            return;
+                        }
+                    };
+                    let service = app.map_request(move |mut req: Request<Incoming>| {
+                        req.extensions_mut().insert(ConnectInfo::<SocketAddr>(peer));
+                        req
+                    });
+                    let service = TowerToHyperService::new(service);
+                    let _ = Builder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(TokioIo::new(tls), service)
+                        .await;
+                });
             }
-        };
-        let _ = tcp.set_nodelay(true);
-        let acceptor = acceptor.clone();
-        let app = app.clone();
-        tokio::spawn(async move {
-            let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
-                    tracing::debug!(%peer, "handshake TLS fallido: {e}");
-                    return;
-                }
-                Err(_) => {
-                    tracing::debug!(%peer, "handshake TLS caducado");
-                    return;
-                }
-            };
-            let service = app.map_request(move |mut req: Request<Incoming>| {
-                req.extensions_mut().insert(ConnectInfo::<SocketAddr>(peer));
-                req
-            });
-            let service = TowerToHyperService::new(service);
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(tls), service)
-                .await;
-        });
+        }
     }
+}
+
+/// Acepta conexiones TLS y sirve la aplicación indefinidamente.
+pub async fn serve(listener: TcpListener, acceptor: TlsAcceptor, app: Router) -> std::io::Result<()> {
+    serve_with_shutdown(listener, acceptor, app, std::future::pending()).await
 }

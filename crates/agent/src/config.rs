@@ -1,4 +1,4 @@
-use std::env;
+use std::{env, path::PathBuf};
 
 /// Códec de vídeo deseado para la sesión.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +41,9 @@ pub struct Config {
     pub max_session_secs: u64,
     /// Sesión cerrada tras este tiempo sin entrada del cliente, en segundos.
     pub idle_timeout_secs: u64,
+    /// Certificado PEM propio del servidor (RD_TLS_CA o el certificado del
+    /// servidor embebido de la app). `None` valida solo con raíces públicas.
+    pub tls_ca: Option<PathBuf>,
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -64,6 +67,10 @@ impl Config {
             video_bitrate_kbps: env_parse("RD_VIDEO_BITRATE_KBPS", 8000),
             max_session_secs: env_parse("RD_MAX_SESSION_SECS", 3600),
             idle_timeout_secs: env_parse("RD_IDLE_TIMEOUT_SECS", 900),
+            tls_ca: env::var("RD_TLS_CA")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
         }
     }
 }

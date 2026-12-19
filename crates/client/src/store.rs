@@ -15,6 +15,17 @@ pub struct PairedAgent {
     pub public_key: String,
     pub name: String,
     pub paired_at_unix: u64,
+    /// Destino `ip:puerto` del host con el que se emparejó (vacío en datos antiguos).
+    #[serde(default)]
+    pub host: String,
+}
+
+/// Huella TLS confirmada para un destino `ip:puerto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedHost {
+    pub host: String,
+    pub fingerprint: String,
+    pub saved_at_unix: u64,
 }
 
 /// Directorio de datos del cliente. `RD_DATA_DIR` lo sobrescribe.
@@ -34,6 +45,49 @@ fn identity_path(dir: &Path) -> PathBuf {
 
 fn agents_path(dir: &Path) -> PathBuf {
     dir.join("paired_agents.json")
+}
+
+fn known_hosts_path(dir: &Path) -> PathBuf {
+    dir.join("known_hosts.json")
+}
+
+/// Huellas TLS guardadas (confianza al primer uso).
+pub fn load_pins(dir: &Path) -> Vec<PinnedHost> {
+    let Ok(text) = fs::read_to_string(known_hosts_path(dir)) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_pins(dir: &Path, pins: &[PinnedHost]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(pins).map_err(|e| e.to_string())?;
+    fs::write(known_hosts_path(dir), text).map_err(|e| e.to_string())
+}
+
+pub fn pin_for(dir: &Path, host: &str) -> Option<String> {
+    load_pins(dir)
+        .into_iter()
+        .find(|p| p.host == host)
+        .map(|p| p.fingerprint)
+}
+
+/// Guarda o sustituye la huella de un host. Debe llamarse solo tras la
+/// confirmación explícita del usuario (primera vez o huella cambiada).
+pub fn save_pin(dir: &Path, host: &str, fingerprint: &str) -> Result<(), String> {
+    let mut pins = load_pins(dir);
+    pins.retain(|p| p.host != host);
+    pins.push(PinnedHost {
+        host: host.to_string(),
+        fingerprint: fingerprint.to_string(),
+        saved_at_unix: now_unix(),
+    });
+    save_pins(dir, &pins)
+}
+
+/// Agente emparejado con un destino concreto, si existe.
+pub fn agent_for_host<'a>(agents: &'a [PairedAgent], host: &str) -> Option<&'a PairedAgent> {
+    agents.iter().find(|a| a.host == host)
 }
 
 pub fn now_unix() -> u64 {
@@ -97,6 +151,7 @@ mod tests {
             public_key: "pk".into(),
             name: "Equipo abc".into(),
             paired_at_unix: 1,
+            host: "192.168.1.20:8443".into(),
         };
         let agents = upsert_agent(&dir, agent.clone()).unwrap();
         assert_eq!(agents.len(), 1);
@@ -114,6 +169,19 @@ mod tests {
         let a = load_or_create_identity(&dir).unwrap();
         let b = load_or_create_identity(&dir).unwrap();
         assert_eq!(a.public_key_hex(), b.public_key_hex());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huellas_guardadas_por_host() {
+        let dir = std::env::temp_dir().join(format!("rd-client-pin-{}", rd_crypto::random_hex(4)));
+        assert_eq!(pin_for(&dir, "10.0.0.2:8443"), None);
+        save_pin(&dir, "10.0.0.2:8443", &"aa".repeat(32)).unwrap();
+        save_pin(&dir, "10.0.0.3:8443", &"bb".repeat(32)).unwrap();
+        save_pin(&dir, "10.0.0.2:8443", &"cc".repeat(32)).unwrap();
+        assert_eq!(load_pins(&dir).len(), 2);
+        assert_eq!(pin_for(&dir, "10.0.0.2:8443"), Some("cc".repeat(32)));
+        assert_eq!(pin_for(&dir, "10.0.0.3:8443"), Some("bb".repeat(32)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

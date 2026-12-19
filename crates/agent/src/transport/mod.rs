@@ -4,7 +4,10 @@
 use std::{
     net::SocketAddr,
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -28,10 +31,25 @@ use crate::{
     encode::{EncodePipeline, EncodedPacket, VideoCodec, VideoGate},
     input::{platform_injector, InputInjector},
     store,
-    win::{cursor_position, spawn_kill_hotkey, ControlIndicator},
+    win::{cursor_position, ControlIndicator},
 };
 
 type WsError = tokio_tungstenite::tungstenite::Error;
+
+/// Eventos que el agente comunica a la interfaz que lo embebe (app `rd-app`).
+#[derive(Debug, Clone)]
+pub enum AgentEvento {
+    CodigoEmparejamiento { codigo: String, caduca_en: u64 },
+    EmparejamientoResultado { cliente: String, aceptado: bool },
+    SesionIniciada {
+        cliente: String,
+        permisos: Permissions,
+    },
+    SesionTerminada {
+        cliente: String,
+        motivo: String,
+    },
+}
 
 /// Todo lo que necesita el bucle principal del agente.
 pub struct AgentContext {
@@ -40,6 +58,16 @@ pub struct AgentContext {
     pub policy: Arc<dyn ConsentPolicy>,
     pub data_dir: std::path::PathBuf,
     pub audit: Arc<AuditLog>,
+    /// Canal opcional de eventos hacia la interfaz (modo app).
+    pub eventos: Option<mpsc::UnboundedSender<AgentEvento>>,
+    /// Señal opcional de parada ordenada (modo app). `None` en la CLI.
+    pub parada: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+fn emitir(eventos: &Option<mpsc::UnboundedSender<AgentEvento>>, evento: AgentEvento) {
+    if let Some(tx) = eventos {
+        let _ = tx.send(evento);
+    }
 }
 
 /// Mensajes que el hilo/tarea del canal directo envía al bucle principal del agente.
@@ -315,18 +343,63 @@ fn banner_pairing(device_id: &str, code: &str, expires_in_secs: u64) {
     println!("===========================================================");
 }
 
-/// Ejecuta el agente indefinidamente, reconectando si se pierde la conexión.
-pub async fn run_agent(ctx: AgentContext) {
-    let (kill_tx, mut kill_rx) = mpsc::unbounded_channel::<()>();
-    spawn_kill_hotkey(kill_tx.clone());
-    let _keep_kill_tx = kill_tx.clone();
+/// Espera a que la señal de parada pase a `true`. Sin señal, nunca termina.
+async fn esperar_parada(parada: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match parada {
+        None => std::future::pending::<()>().await,
+        Some(rx) => loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        },
+    }
+}
 
-    loop {
-        match run_connection(&ctx, &mut kill_rx, &kill_tx).await {
-            Ok(()) => tracing::info!("conexión cerrada; reconectando"),
-            Err(e) => tracing::warn!("conexión con el servidor perdida: {e}"),
+fn parada_pedida(parada: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    parada.as_ref().map(|rx| *rx.borrow()).unwrap_or(false)
+}
+
+/// Ejecuta el agente hasta que se pide parar (modo app) o indefinidamente
+/// (CLI). Con `parada`, al activarse se cancela la conexión/sesión en curso, se
+/// cierra el atajo global y se espera a su hilo antes de volver.
+pub async fn run_agent(mut ctx: AgentContext) {
+    let (kill_tx, mut kill_rx) = mpsc::unbounded_channel::<()>();
+    let hotkey_stop = Arc::new(AtomicBool::new(false));
+    let hotkey = crate::win::spawn_kill_hotkey_cancelable(kill_tx.clone(), hotkey_stop.clone());
+    let mut parada = ctx.parada.take();
+
+    while !parada_pedida(&parada) {
+        let resultado = {
+            let conexion = run_connection(&ctx, &mut kill_rx, &kill_tx);
+            tokio::pin!(conexion);
+            tokio::select! {
+                r = &mut conexion => Some(r),
+                _ = esperar_parada(&mut parada) => None,
+            }
+        };
+        if parada_pedida(&parada) {
+            break;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        match resultado {
+            Some(Ok(())) => tracing::info!("conexión cerrada; reconectando"),
+            Some(Err(e)) => tracing::warn!("conexión con el servidor perdida: {e}"),
+            None => break,
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = esperar_parada(&mut parada) => break,
+        }
+    }
+
+    hotkey_stop.store(true, Ordering::SeqCst);
+    if let Some(handle) = hotkey {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
     }
 }
 
@@ -339,9 +412,14 @@ async fn run_connection(
     let data_dir: &Path = &ctx.data_dir;
     let audit_log = ctx.audit.as_ref();
 
-    let ws = rd_net::connect(&ctx.config.server_url)
-        .await
-        .map_err(|e| e.to_string())?;
+    let ws = match &ctx.config.tls_ca {
+        Some(path) => {
+            let ca = path.to_string_lossy();
+            rd_net::connect_with_ca(&ctx.config.server_url, Some(ca.as_ref())).await
+        }
+        None => rd_net::connect(&ctx.config.server_url).await,
+    }
+    .map_err(|e| e.to_string())?;
     let (mut write, mut read) = ws.split();
 
     // --- Registro firmado del dispositivo ---
@@ -411,7 +489,16 @@ async fn run_connection(
                         };
                         match sig {
                             SignalMessage::PairingCode { code, expires_in_secs } => {
-                                banner_pairing(&identity.device_id(), &code, expires_in_secs);
+                                if ctx.eventos.is_none() {
+                                    banner_pairing(&identity.device_id(), &code, expires_in_secs);
+                                }
+                                emitir(
+                                    &ctx.eventos,
+                                    AgentEvento::CodigoEmparejamiento {
+                                        codigo: code,
+                                        caduca_en: expires_in_secs,
+                                    },
+                                );
                                 code_timer.reset();
                             }
                             SignalMessage::PairingRequest { request_id, client_name, client_public_key } => {
@@ -422,6 +509,13 @@ async fn run_connection(
                                     .unwrap_or(false);
                                 audit(audit_log, if approved { "pair_approved_locally" } else { "pair_denied_locally" },
                                     json!({ "client_name": client_name, "client_key": &client_public_key[..16.min(client_public_key.len())] }));
+                                emitir(
+                                    &ctx.eventos,
+                                    AgentEvento::EmparejamientoResultado {
+                                        cliente: client_name.clone(),
+                                        aceptado: approved,
+                                    },
+                                );
                                 send_signal(&mut write, &SignalMessage::PairResponse { request_id, accept: approved }).await?;
                             }
                             SignalMessage::PairingCompleted { client_public_key, client_name } => {
@@ -564,9 +658,18 @@ async fn run_connection(
                                     &client_name,
                                     kill_tx.clone(),
                                 );
-                                println!("\n[RD] «{client_name}» está conectado. Usa el botón «Terminar ahora» o Ctrl+Alt+F12 para cortar.\n");
+                                if ctx.eventos.is_none() {
+                                    println!("\n[RD] «{client_name}» está conectado. Usa el botón «Terminar ahora» o Ctrl+Alt+F12 para cortar.\n");
+                                }
                                 audit(audit_log, "session_started", json!({ "session_id": session_id, "granted": granted.to_wire() }));
                                 tracing::info!(%session_id, cliente = %client_name, "sesión iniciada");
+                                emitir(
+                                    &ctx.eventos,
+                                    AgentEvento::SesionIniciada {
+                                        cliente: client_name.clone(),
+                                        permisos: granted,
+                                    },
+                                );
                                 active = Some(ActiveSession {
                                     session_id,
                                     channel,

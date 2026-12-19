@@ -354,6 +354,29 @@ impl Inner {
         );
     }
 
+    /// Busca el agente conectado cuyo código de emparejamiento activo coincide.
+    /// Devuelve `None` si no hay ninguno o si hay ambigüedad entre varios.
+    fn resolve_agent_by_code(&self, code: &str) -> Option<String> {
+        if code.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut encontrado: Option<String> = None;
+        for (device_id, entry) in &self.codes {
+            if entry.expires > now
+                && entry.attempts_left > 0
+                && entry.code == code
+                && self.agents.contains_key(device_id)
+            {
+                if encontrado.is_some() {
+                    return None;
+                }
+                encontrado = Some(device_id.clone());
+            }
+        }
+        encontrado
+    }
+
     /// Registra un fallo de emparejamiento: auditoría y alerta periódica por IP.
     fn pairing_failed(&mut self, ip: Option<IpAddr>, device_id: &str) {
         let Some(ip) = ip else { return };
@@ -398,6 +421,21 @@ impl Inner {
             self.error(conn_id, "pairing_failed", "código o dispositivo no válido");
             return;
         }
+        // La app de escritorio no pide el número de equipo: con `device_id`
+        // vacío se resuelve el agente por su código activo (único). Si hay
+        // colisión entre dos agentes o no hay coincidencia, se rechaza.
+        let device_id = if device_id.is_empty() {
+            match self.resolve_agent_by_code(&code) {
+                Some(id) => id,
+                None => {
+                    self.pairing_failed(ip, "");
+                    self.error(conn_id, "pairing_failed", "código o dispositivo no válido");
+                    return;
+                }
+            }
+        } else {
+            device_id
+        };
         let Some(&agent_conn) = self.agents.get(&device_id) else {
             self.error(conn_id, "agent_offline", "el dispositivo no está conectado");
             return;

@@ -22,9 +22,31 @@ use rd_proto::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::errores::{self, ErrorConexion};
 use crate::resilience::{FrameLossDetector, WatchdogEvent};
 use crate::store::PairedAgent;
 use crate::textos;
+
+/// Cómo se valida el certificado TLS del servidor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeguridadTls {
+    /// Raíces públicas más `RD_TLS_CA` (comportamiento clásico; solo opciones avanzadas).
+    DelSistema,
+    /// Certificado fijado por huella SHA-256 (confianza al primer uso).
+    Huella(String),
+}
+
+fn direccion_de_url(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    rest.split('/').next().unwrap_or(rest).to_string()
+}
+
+async fn abrir(server_url: &str, seguridad: &SeguridadTls) -> Result<Ws, rd_net::NetError> {
+    match seguridad {
+        SeguridadTls::DelSistema => rd_net::connect(server_url).await,
+        SeguridadTls::Huella(huella) => rd_net::connect_pinned(server_url, huella).await,
+    }
+}
 
 /// Fotograma de vídeo recibido (JPEG completo, parche JPEG o H.264 Annex B).
 #[derive(Debug, Clone)]
@@ -99,6 +121,20 @@ pub enum NetEvent {
         /// usuario, rechazo del host/autenticación o versión incompatible.
         retryable: bool,
     },
+    /// Clasificación estructurada del fallo de la sesión (para mensajes con acción).
+    FalloConexion {
+        error: ErrorConexion,
+    },
+}
+
+impl NetEvent {
+    /// Solo mensajes de error del host rechazan sin reintento.
+    pub fn fallo_de(&self) -> Option<&ErrorConexion> {
+        match self {
+            NetEvent::FalloConexion { error } => Some(error),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,11 +193,134 @@ fn direct_aad(session_id: &str) -> Vec<u8> {
     format!("{session_id}|direct").into_bytes()
 }
 
-async fn connect(server_url: &str) -> Result<Ws, String> {
-    rd_net::connect(server_url).await.map_err(|e| {
+async fn connect(server_url: &str, seguridad: &SeguridadTls) -> Result<Ws, String> {
+    abrir(server_url, seguridad).await.map_err(|e| {
         eprintln!("conexión al servidor: {e}");
         textos::ERROR_SERVIDOR_INACCESIBLE.to_string()
     })
+}
+
+/// Lee la siguiente señal con límite de tiempo y errores clasificados para la app.
+async fn leer_senal(ws: &mut Ws, timeout: Duration) -> Result<SignalMessage, ErrorConexion> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorConexion::ServidorNoDisponible {
+                detalle: "sin respuesta a tiempo".into(),
+            });
+        }
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Err(_) => {
+                return Err(ErrorConexion::ServidorNoDisponible {
+                    detalle: "sin respuesta a tiempo".into(),
+                })
+            }
+            Ok(None) => {
+                return Err(ErrorConexion::ServidorNoDisponible {
+                    detalle: "el servidor cerró la conexión".into(),
+                })
+            }
+            Ok(Some(Err(e))) => {
+                eprintln!("señalización: {e}");
+                return Err(ErrorConexion::ServidorNoDisponible {
+                    detalle: e.to_string(),
+                });
+            }
+            Ok(Some(Ok(Message::Text(text)))) => {
+                return serde_json::from_str(&text).map_err(|e| {
+                    eprintln!("respuesta del servidor: {e}");
+                    ErrorConexion::RespuestaInesperada
+                });
+            }
+            Ok(Some(Ok(Message::Close(_)))) => {
+                return Err(ErrorConexion::ServidorNoDisponible {
+                    detalle: "el servidor cerró la conexión".into(),
+                })
+            }
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
+async fn enviar_senal(ws: &mut Ws, msg: &SignalMessage) -> Result<(), ErrorConexion> {
+    let text = serde_json::to_string(msg).map_err(|_| ErrorConexion::RespuestaInesperada)?;
+    ws.send(Message::Text(text)).await.map_err(|e| {
+        eprintln!("envío al servidor: {e}");
+        ErrorConexion::ServidorNoDisponible {
+            detalle: e.to_string(),
+        }
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultadoEmparejamiento {
+    pub device_id: String,
+    pub agent_public_key: String,
+}
+
+/// Empareja el cliente con el host usando solo su IP/puerto y el código de
+/// acceso: el servidor resuelve el equipo por el código activo (device_id vacío).
+pub async fn emparejar(
+    server_url: &str,
+    seguridad: &SeguridadTls,
+    identity: &Identity,
+    code: &str,
+    client_name: &str,
+) -> Result<ResultadoEmparejamiento, ErrorConexion> {
+    let direccion = direccion_de_url(server_url);
+    let mut ws = abrir(server_url, seguridad)
+        .await
+        .map_err(|e| errores::error_de_net(&e, &direccion))?;
+    match leer_senal(&mut ws, Duration::from_secs(15)).await? {
+        SignalMessage::Hello {
+            protocol_version, ..
+        } if protocol_version == PROTOCOL_VERSION => {}
+        SignalMessage::Hello { .. } => return Err(ErrorConexion::VersionIncompatible),
+        _ => return Err(ErrorConexion::RespuestaInesperada),
+    }
+    enviar_senal(
+        &mut ws,
+        &SignalMessage::PairRequest {
+            device_id: String::new(),
+            code: code.to_string(),
+            client_public_key: identity.public_key_hex(),
+            client_name: client_name.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .await?;
+    loop {
+        match leer_senal(&mut ws, Duration::from_secs(120)).await? {
+            SignalMessage::PairOutcome {
+                accepted: true,
+                device_id,
+                agent_public_key,
+                ..
+            } => {
+                if device_id_from_public_key(&agent_public_key).as_deref()
+                    != Some(device_id.as_str())
+                {
+                    return Err(ErrorConexion::EquipoDesconectado);
+                }
+                return Ok(ResultadoEmparejamiento {
+                    device_id,
+                    agent_public_key,
+                });
+            }
+            SignalMessage::PairOutcome {
+                accepted: false, ..
+            } => return Err(ErrorConexion::HostRechazo),
+            SignalMessage::Error { code, message } => {
+                return Err(errores::error_de_codigo_servidor(&code, &message));
+            }
+            SignalMessage::Hello {
+                protocol_version, ..
+            } if protocol_version == PROTOCOL_VERSION => continue,
+            SignalMessage::Hello { .. } => return Err(ErrorConexion::VersionIncompatible),
+            _ => return Err(ErrorConexion::RespuestaInesperada),
+        }
+    }
 }
 
 async fn send_json(ws: &mut Ws, msg: &SignalMessage) -> Result<(), String> {
@@ -239,7 +398,16 @@ pub async fn pair(
     client_name: String,
     events: UnboundedSender<NetEvent>,
 ) {
-    let outcome = match pair_inner(&server_url, &identity, &device_id, &code, &client_name).await {
+    let outcome = match pair_inner(
+        &server_url,
+        &SeguridadTls::DelSistema,
+        &identity,
+        &device_id,
+        &code,
+        &client_name,
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         Err(reason) => NetEvent::PairOutcome {
             accepted: false,
@@ -253,12 +421,13 @@ pub async fn pair(
 
 async fn pair_inner(
     server_url: &str,
+    seguridad: &SeguridadTls,
     identity: &Identity,
     device_id: &str,
     code: &str,
     client_name: &str,
 ) -> Result<NetEvent, String> {
-    let mut ws = connect(server_url).await?;
+    let mut ws = connect(server_url, seguridad).await?;
     match next_signal(&mut ws, Duration::from_secs(15)).await? {
         SignalMessage::Hello {
             protocol_version, ..
@@ -498,6 +667,7 @@ struct SessionEnd {
 struct SessionError {
     reason: String,
     retryable: bool,
+    clase: ErrorConexion,
 }
 
 impl From<String> for SessionError {
@@ -505,6 +675,7 @@ impl From<String> for SessionError {
         // Por defecto los errores son de red/servidor y admiten reintento; los
         // rechazos explícitos se construyen con `SessionError::fatal`.
         Self {
+            clase: ErrorConexion::Otro(reason.clone()),
             reason,
             retryable: true,
         }
@@ -516,11 +687,20 @@ impl SessionError {
         Self {
             reason: reason.into(),
             retryable: false,
+            clase: ErrorConexion::RespuestaInesperada,
+        }
+    }
+
+    fn con(reason: impl Into<String>, retryable: bool, clase: ErrorConexion) -> Self {
+        Self {
+            reason: reason.into(),
+            retryable,
+            clase,
         }
     }
 }
 
-/// Ejecuta una sesión completa. Emite eventos al interfaz y obedece sus comandos.
+/// Ejecuta una sesión completa con la validación TLS clásica (avanzado).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session(
     server_url: String,
@@ -532,8 +712,37 @@ pub async fn run_session(
     commands: UnboundedReceiver<NetCommand>,
     ctx: Context,
 ) {
-    let (reason, retryable) = match session_inner(
+    run_session_con(
+        server_url,
+        SeguridadTls::DelSistema,
+        identity,
+        agent,
+        client_name,
+        requested,
+        events,
+        commands,
+        ctx,
+    )
+    .await;
+}
+
+/// Ejecuta una sesión completa con el modo de seguridad TLS indicado. Emite
+/// `FalloConexion` (clasificado) y `Closed` al terminar.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session_con(
+    server_url: String,
+    seguridad: SeguridadTls,
+    identity: Identity,
+    agent: PairedAgent,
+    client_name: String,
+    requested: Permissions,
+    events: UnboundedSender<NetEvent>,
+    commands: UnboundedReceiver<NetCommand>,
+    ctx: Context,
+) {
+    let (reason, retryable, clase) = match session_inner(
         &server_url,
+        &seguridad,
         &identity,
         &agent,
         &client_name,
@@ -544,9 +753,12 @@ pub async fn run_session(
     )
     .await
     {
-        Ok(end) => (end.reason, end.retryable),
-        Err(err) => (err.reason, err.retryable),
+        Ok(end) => (end.reason, end.retryable, None),
+        Err(err) => (err.reason, err.retryable, Some(err.clase)),
     };
+    if let Some(error) = clase {
+        let _ = events.send(NetEvent::FalloConexion { error });
+    }
     let _ = events.send(NetEvent::Closed { reason, retryable });
     ctx.request_repaint();
 }
@@ -554,6 +766,7 @@ pub async fn run_session(
 #[allow(clippy::too_many_arguments)]
 async fn session_inner(
     server_url: &str,
+    seguridad: &SeguridadTls,
     identity: &Identity,
     agent: &PairedAgent,
     client_name: &str,
@@ -562,14 +775,36 @@ async fn session_inner(
     mut commands: UnboundedReceiver<NetCommand>,
     ctx: &Context,
 ) -> Result<SessionEnd, SessionError> {
-    let mut ws = connect(server_url).await?;
+    let mut ws = match abrir(server_url, seguridad).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            let direccion = direccion_de_url(server_url);
+            let error = errores::error_de_net(&e, &direccion);
+            return Err(SessionError::con(
+                textos::ERROR_SERVIDOR_INACCESIBLE,
+                true,
+                error,
+            ));
+        }
+    };
     match next_signal(&mut ws, Duration::from_secs(15)).await? {
         SignalMessage::Hello {
             protocol_version, ..
-        } => check_server_version(protocol_version).map_err(SessionError::fatal)?,
+        } if protocol_version == PROTOCOL_VERSION => {}
+        SignalMessage::Hello { .. } => {
+            return Err(SessionError::con(
+                textos::ERROR_VERSION,
+                false,
+                ErrorConexion::VersionIncompatible,
+            ))
+        }
         other => {
             eprintln!("respuesta inesperada del servidor: {other:?}");
-            return Err(SessionError::fatal(textos::ERROR_MENSAJE_INESPERADO));
+            return Err(SessionError::con(
+                textos::ERROR_MENSAJE_INESPERADO,
+                false,
+                ErrorConexion::RespuestaInesperada,
+            ));
         }
     }
 
@@ -622,20 +857,38 @@ async fn session_inner(
                 )
             }
             SignalMessage::SessionRejected { reason, .. } => {
-                return Err(SessionError::fatal(human_rejection(&reason)))
+                return Err(SessionError::con(
+                    human_rejection(&reason),
+                    false,
+                    errores::error_de_rechazo_sesion(&reason),
+                ))
             }
             SignalMessage::Error { code, message } => {
-                return Err(SessionError::fatal(server_error_text(&code, &message)));
+                return Err(SessionError::con(
+                    server_error_text(&code, &message),
+                    false,
+                    errores::error_de_codigo_servidor(&code, &message),
+                ));
             }
             SignalMessage::Hello {
                 protocol_version, ..
             } => {
-                check_server_version(protocol_version).map_err(SessionError::fatal)?;
+                if protocol_version != PROTOCOL_VERSION {
+                    return Err(SessionError::con(
+                        textos::ERROR_VERSION,
+                        false,
+                        ErrorConexion::VersionIncompatible,
+                    ));
+                }
                 continue;
             }
             other => {
                 eprintln!("respuesta inesperada del servidor: {other:?}");
-                return Err(SessionError::fatal(textos::ERROR_MENSAJE_INESPERADO));
+                return Err(SessionError::con(
+                    textos::ERROR_MENSAJE_INESPERADO,
+                    false,
+                    ErrorConexion::RespuestaInesperada,
+                ));
             }
         }
     };
@@ -927,7 +1180,11 @@ async fn session_inner(
                                     })
                                 }
                                 SignalMessage::Error { code, message } => {
-                                    return Err(SessionError::fatal(server_error_text(&code, &message)))
+                                    return Err(SessionError::con(
+                                        server_error_text(&code, &message),
+                                        false,
+                                        errores::error_de_codigo_servidor(&code, &message),
+                                    ));
                                 }
                                 _ => {}
                             }

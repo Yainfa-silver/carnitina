@@ -51,41 +51,73 @@ impl ConsentPolicy for DenyAll {
     }
 }
 
-/// Diálogo nativo de Windows: una sola aprobación clara por solicitud, con
-/// «No permitir» por defecto y enfocado.
+/// Pregunta al usuario por cada permiso pedido, por separado y en este orden:
+/// ver la pantalla, controlar ratón y teclado, y portapapeles.
+///
+/// - Denegar «ver» deniega toda la solicitud sin preguntar lo demás.
+/// - Permitir «ver» y denegar «controlar» concede solo vista.
+/// - El portapapeles se pregunta aparte solo si se pidió.
+///
+/// `preguntar(titulo, encabezado, que, detalle)` devuelve `true` si el usuario
+/// pulsa «Permitir».
+pub fn decidir_por_separado(
+    request: &ConsentRequest,
+    preguntar: &mut dyn FnMut(&str, &str, &str, &str) -> bool,
+) -> Decision {
+    if request.requested.is_empty() {
+        return Decision::Deny;
+    }
+    let encabezado = crate::textos::titulo_quiere(&request.requester);
+    let mut concedidos = Permissions::default();
+    if request.requested.view {
+        if !preguntar(
+            crate::textos::TITULO_SOLICITUD,
+            &encabezado,
+            crate::textos::QUIERE_VER,
+            crate::textos::DETALLE_VER,
+        ) {
+            return Decision::Deny;
+        }
+        concedidos.view = true;
+    }
+    if request.requested.control
+        && preguntar(
+            crate::textos::TITULO_SOLICITUD,
+            &encabezado,
+            crate::textos::QUIERE_CONTROLAR,
+            crate::textos::DETALLE_CONTROL,
+        )
+    {
+        concedidos.control = true;
+    }
+    if request.requested.clipboard
+        && preguntar(
+            crate::textos::TITULO_SOLICITUD,
+            &encabezado,
+            crate::textos::QUIERE_PORTAPAPELES,
+            crate::textos::PORTAPAPELES_DETALLE,
+        )
+    {
+        concedidos.clipboard = true;
+    }
+    if concedidos.is_empty() {
+        Decision::Deny
+    } else {
+        Decision::Allow(concedidos)
+    }
+}
+
+/// Diálogos nativos de Windows: uno por permiso, con «No permitir» por defecto
+/// y enfocado.
 #[cfg(windows)]
 pub struct DialogConsent;
 
 #[cfg(windows)]
 impl ConsentPolicy for DialogConsent {
     fn decide(&self, request: &ConsentRequest) -> Decision {
-        let what = match (request.requested.view, request.requested.control) {
-            (true, true) => crate::textos::QUIERE_VER_Y_CONTROLAR,
-            (true, false) => crate::textos::QUIERE_VER,
-            (false, true) => crate::textos::QUIERE_CONTROLAR,
-            (false, false) if request.requested.clipboard => {
-                crate::textos::QUIERE_PORTAPAPELES
-            }
-            (false, false) => return Decision::Deny,
-        };
-        let detail = if request.requested.clipboard
-            && (request.requested.view || request.requested.control)
-        {
-            crate::textos::PORTAPAPELES_DETALLE
-        } else {
-            ""
-        };
-        let heading = crate::textos::titulo_quiere(&request.requester);
-        if crate::win::ask_permission(
-            crate::textos::TITULO_SOLICITUD,
-            &heading,
-            what,
-            detail,
-        ) {
-            Decision::Allow(request.requested)
-        } else {
-            Decision::Deny
-        }
+        decidir_por_separado(request, &mut |titulo, encabezado, que, detalle| {
+            crate::win::ask_permission(titulo, encabezado, que, detalle)
+        })
     }
 
     fn confirm_pairing(&self, client_name: &str) -> bool {
@@ -103,15 +135,92 @@ impl ConsentPolicy for DialogConsent {
 mod tests {
     use super::*;
 
+    fn solicitud(requested: Permissions) -> ConsentRequest {
+        ConsentRequest {
+            session_id: "s".into(),
+            requester: "Ana".into(),
+            requested,
+        }
+    }
+
     #[test]
     fn deny_all_deniega_todo() {
         let policy = DenyAll;
-        let req = ConsentRequest {
-            session_id: "s".into(),
-            requester: "x".into(),
-            requested: Permissions::view_and_control(),
-        };
+        let req = solicitud(Permissions::view_and_control());
         assert_eq!(policy.decide(&req), Decision::Deny);
         assert!(!policy.confirm_pairing("x"));
+    }
+
+    #[test]
+    fn permite_ver_y_deniega_control() {
+        let req = solicitud(Permissions::view_and_control());
+        let mut respuestas = [true, false].into_iter();
+        let mut preguntas: Vec<String> = Vec::new();
+        let decision = decidir_por_separado(&req, &mut |_t, _h, que, _d| {
+            preguntas.push(que.to_string());
+            respuestas.next().unwrap()
+        });
+        assert_eq!(decision, Decision::Allow(Permissions::view_only()));
+        assert_eq!(
+            preguntas,
+            vec![
+                crate::textos::QUIERE_VER.to_string(),
+                crate::textos::QUIERE_CONTROLAR.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn denegar_ver_deniega_todo_sin_preguntar_control() {
+        let req = solicitud(Permissions::view_and_control());
+        let mut llamadas = 0;
+        let decision = decidir_por_separado(&req, &mut |_t, _h, _que, _d| {
+            llamadas += 1;
+            false
+        });
+        assert_eq!(decision, Decision::Deny);
+        assert_eq!(llamadas, 1, "no se pregunta control si se denegó ver");
+    }
+
+    #[test]
+    fn portapapeles_se_decide_aparte() {
+        let mut req = solicitud(Permissions::view_and_control());
+        req.requested.clipboard = true;
+        let mut respuestas = [true, false, true].into_iter();
+        let mut preguntas: Vec<String> = Vec::new();
+        let decision = decidir_por_separado(&req, &mut |_t, _h, que, _d| {
+            preguntas.push(que.to_string());
+            respuestas.next().unwrap()
+        });
+        let mut esperado = Permissions::view_only();
+        esperado.clipboard = true;
+        assert_eq!(decision, Decision::Allow(esperado));
+        assert_eq!(preguntas.len(), 3);
+        assert_eq!(preguntas[2], crate::textos::QUIERE_PORTAPAPELES);
+    }
+
+    #[test]
+    fn permitir_todo_concede_todo_lo_pedido() {
+        let mut req = solicitud(Permissions::view_and_control());
+        req.requested.clipboard = true;
+        let mut respuestas = [true, true, true].into_iter();
+        let decision = decidir_por_separado(&req, &mut |_t, _h, _que, _d| {
+            respuestas.next().unwrap()
+        });
+        let mut esperado = Permissions::view_and_control();
+        esperado.clipboard = true;
+        assert_eq!(decision, Decision::Allow(esperado));
+    }
+
+    #[test]
+    fn solicitud_vacia_se_deniega_sin_preguntar() {
+        let req = solicitud(Permissions::default());
+        let mut llamadas = 0;
+        let decision = decidir_por_separado(&req, &mut |_t, _h, _que, _d| {
+            llamadas += 1;
+            true
+        });
+        assert_eq!(decision, Decision::Deny);
+        assert_eq!(llamadas, 0);
     }
 }

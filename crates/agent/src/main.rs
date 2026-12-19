@@ -154,6 +154,8 @@ async fn main() -> ExitCode {
         policy: build_policy(),
         data_dir: dir,
         audit,
+        eventos: None,
+        parada: None,
     })
     .await;
     ExitCode::SUCCESS

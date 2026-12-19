@@ -27,9 +27,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorInfo,
-    GetMessageW, GetSystemMetrics, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    GetMessageW, GetSystemMetrics, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW,
     SetForegroundWindow, ShowWindow, TranslateMessage, CURSORINFO, CURSOR_SHOWING, CS_HREDRAW,
-    CS_VREDRAW, HMENU, IDC_ARROW, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    CS_VREDRAW, HMENU, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SW_SHOWNA, WM_CLOSE,
     WM_DESTROY, WM_HOTKEY,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -507,9 +508,21 @@ const KILL_HOTKEY_ID: i32 = 0x5244;
 
 /// Registra Ctrl+Alt+F12 como atajo global de desconexión de emergencia.
 /// Cada pulsación envía `()` por el canal.
-#[allow(unsafe_code)]
 pub fn spawn_kill_hotkey(tx: UnboundedSender<()>) {
-    let _ = std::thread::Builder::new()
+    let _ = spawn_kill_hotkey_cancelable(
+        tx,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+}
+
+/// Igual que `spawn_kill_hotkey`, pero el hilo termina y libera el atajo cuando
+/// `stop` pasa a `true`. Devuelve el `JoinHandle` para poder esperarlo.
+#[allow(unsafe_code)]
+pub fn spawn_kill_hotkey_cancelable(
+    tx: UnboundedSender<()>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("rd-hotkey".into())
         .spawn(move || {
             // SAFETY: llamadas Win32 con argumentos válidos; sin HWND el atajo se
@@ -522,14 +535,19 @@ pub fn spawn_kill_hotkey(tx: UnboundedSender<()>) {
                     return;
                 }
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, hwnd, 0, 0).as_bool() {
-                    if msg.message == WM_HOTKEY && msg.wParam.0 == KILL_HOTKEY_ID as usize {
-                        let _ = tx.send(());
+                while !stop.load(Ordering::SeqCst) {
+                    // SAFETY: `msg` es local y la cola pertenece a este hilo.
+                    while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_HOTKEY && msg.wParam.0 == KILL_HOTKEY_ID as usize {
+                            let _ = tx.send(());
+                        }
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 let _ = UnregisterHotKey(hwnd, KILL_HOTKEY_ID);
             }
-        });
+        })
+        .ok()
 }
 
 static INDICATOR_HWND: AtomicIsize = AtomicIsize::new(0);

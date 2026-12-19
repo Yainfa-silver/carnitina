@@ -11,6 +11,8 @@ Aplicación de control remoto de escritorio con foco en latencia baja y segurida
 - Bloque C (seguridad del canal directo): [docs/BLOQUE_C.md](docs/BLOQUE_C.md)
 - Bloque D (calidad y verificación: fuzzing, auditoría de dependencias, CI, unsafe): [docs/BLOQUE_D.md](docs/BLOQUE_D.md)
 - Fase 5 (producto y conectividad, estado real): [docs/FASE5.md](docs/FASE5.md)
+- Aplicación única `rd-app` (estado por fases F1–F7): [docs/APP_UNICA.md](docs/APP_UNICA.md)
+- Prueba manual de `rd-app` en dos PC: [docs/PRUEBA_APP_UNICA.md](docs/PRUEBA_APP_UNICA.md)
 - Checklist de prueba manual en dos equipos: [docs/PRUEBA_MANUAL.md](docs/PRUEBA_MANUAL.md)
 - Modelo de amenazas: [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)
 - Publicación firmada: [docs/RELEASE.md](docs/RELEASE.md)
@@ -44,6 +46,26 @@ fuzz/          Objetivos cargo-fuzz + runner nativo de mutación (crate aparte)
 .github/       CI (tests, clippy, cargo-audit/deny, fuzzing rápido y nocturno)
 deny.toml      Política de dependencias de cargo-deny
 ```
+
+## Aplicación única `rd-app` (uso normal)
+
+`rd-app` reúne en un solo ejecutable el modo **Compartir este equipo** (servidor de
+señalización/relay y agente embebidos en un hilo propio) y **Conectar a otro equipo** (IP,
+puerto opcional, código de acceso y nombre visible). No necesita certificados previos,
+variables de entorno ni consolas: el certificado del host se genera solo la primera vez y el
+cliente confirma su huella SHA-256 (TOFU). El botón «Permitir en el firewall» pide UAC una vez
+para abrir el puerto TCP en redes privadas. Solo funciona mientras la app está abierta (no
+instala servicio).
+
+```powershell
+cargo build --release -p rd-app
+# binario: target\release\rd-app.exe
+# carpeta portable con README: powershell -ExecutionPolicy Bypass -File packaging\empaquetar_portable.ps1
+```
+
+Detalle de fases, pruebas y límites: [docs/APP_UNICA.md](docs/APP_UNICA.md). Checklist de prueba
+manual en dos PC: [docs/PRUEBA_APP_UNICA.md](docs/PRUEBA_APP_UNICA.md). Instalador Inno Setup
+preparado (sin ejecutar): `packaging\rd-app.iss`.
 
 ## Requisitos
 

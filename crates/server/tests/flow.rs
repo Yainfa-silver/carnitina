@@ -640,6 +640,87 @@ async fn solicitud_de_sesion_con_firma_invalida_se_rechaza() {
     }
 }
 
+/// La app no pide el número de equipo: con `device_id` vacío el servidor
+/// resuelve el agente por el código activo. Un código incorrecto se rechaza.
+#[tokio::test]
+async fn emparejamiento_por_codigo_sin_numero_de_equipo() {
+    let addr = start_server().await;
+    let (mut agent_ws, agent_id, code) = register_agent(addr).await;
+    let client_id = Identity::generate();
+
+    // Código incorrecto con device_id vacío: pairing_failed.
+    let mut malo = connect(addr).await;
+    let _ = recv_msg(&mut malo).await;
+    send(
+        &mut malo,
+        &SignalMessage::PairRequest {
+            device_id: String::new(),
+            code: "000000".into(),
+            client_public_key: client_id.public_key_hex(),
+            client_name: "Cliente".into(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    match recv_msg(&mut malo).await {
+        SignalMessage::Error { code, .. } => assert_eq!(code, "pairing_failed"),
+        other => panic!("se esperaba Error pairing_failed, llegó {other:?}"),
+    }
+
+    // Código correcto con device_id vacío: el agente recibe la solicitud.
+    let mut client_ws = connect(addr).await;
+    let _ = recv_msg(&mut client_ws).await;
+    send(
+        &mut client_ws,
+        &SignalMessage::PairRequest {
+            device_id: String::new(),
+            code,
+            client_public_key: client_id.public_key_hex(),
+            client_name: "Cliente app".into(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    let request_id = match recv_msg(&mut agent_ws).await {
+        SignalMessage::PairingRequest {
+            request_id,
+            client_name,
+            ..
+        } => {
+            assert_eq!(client_name, "Cliente app");
+            request_id
+        }
+        other => panic!("se esperaba PairingRequest, llegó {other:?}"),
+    };
+    send(
+        &mut agent_ws,
+        &SignalMessage::PairResponse {
+            request_id,
+            accept: true,
+        },
+    )
+    .await;
+    match recv_msg(&mut client_ws).await {
+        SignalMessage::PairOutcome {
+            accepted,
+            device_id,
+            agent_public_key,
+            ..
+        } => {
+            assert!(accepted);
+            assert_eq!(device_id, agent_id.device_id());
+            assert_eq!(agent_public_key, agent_id.public_key_hex());
+        }
+        other => panic!("se esperaba PairOutcome, llegó {other:?}"),
+    }
+    match recv_msg(&mut agent_ws).await {
+        SignalMessage::PairingCompleted { client_name, .. } => {
+            assert_eq!(client_name, "Cliente app")
+        }
+        other => panic!("se esperaba PairingCompleted, llegó {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn rafagas_de_mensajes_son_limitadas() {
     let addr = start_server().await;

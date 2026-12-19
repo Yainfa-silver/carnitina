@@ -3106,6 +3106,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rd-app"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "futures-util",
+ "rcgen",
+ "rd-agent",
+ "rd-audit",
+ "rd-client",
+ "rd-crypto",
+ "rd-media",
+ "rd-net",
+ "rd-proto",
+ "rd-server",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "rd-audit"
 version = "0.2.0"
 dependencies = [
@@ -3163,12 +3186,14 @@ name = "rd-net"
 version = "0.2.0"
 dependencies = [
  "getrandom 0.4.4",
+ "hex",
  "hmac",
  "md-5",
  "quinn",
  "rcgen",
  "rustls",
  "sha1",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",

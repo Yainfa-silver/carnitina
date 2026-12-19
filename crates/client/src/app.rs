@@ -444,6 +444,7 @@ impl ClientApp {
                                 public_key: agent_public_key,
                                 name: textos::equipo_numero(self.agents.len() + 1),
                                 paired_at_unix: store::now_unix(),
+                                host: String::new(),
                             };
                             match store::upsert_agent(&self.data_dir, agent.clone()) {
                                 Ok(agents) => {
@@ -565,6 +566,7 @@ impl ClientApp {
                         self.set_status(textos::NO_LLEGA_IMAGEN, StatusTone::Attention);
                     }
                 }
+                NetEvent::FalloConexion { .. } => {}
                 NetEvent::Closed { reason, retryable } => {
                     if matches!(self.pending, Some(Pending::Pairing { .. })) {
                         continue;

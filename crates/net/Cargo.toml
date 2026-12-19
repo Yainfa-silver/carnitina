@@ -16,6 +16,8 @@ webpki-roots.workspace = true
 tokio-tungstenite.workspace = true
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rcgen.workspace = true
+sha2.workspace = true
+hex.workspace = true
 thiserror.workspace = true
 getrandom = "0.4"
 hmac = "0.12"

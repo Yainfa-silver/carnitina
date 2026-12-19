@@ -1,5 +1,4 @@
 //! Textos visibles del host (diálogos y aviso permanente), centralizados.
-
 pub const TITULO_SOLICITUD: &str = "Solicitud de conexión";
 pub fn titulo_quiere(nombre: &str) -> String {
     format!("«{nombre}» quiere conectarse a este equipo")
@@ -10,6 +9,10 @@ pub const QUIERE_VER_Y_CONTROLAR: &str = "Ver y controlar tu ratón y teclado";
 pub const QUIERE_PORTAPAPELES: &str = "Copiar y pegar texto entre los dos equipos";
 pub const PORTAPAPELES_DETALLE: &str =
     "También quiere copiar y pegar texto entre los dos equipos.";
+pub const DETALLE_VER: &str =
+    "Si lo permites, verá tu pantalla mientras dure la conexión. No podrá usar tu ratón ni tu teclado salvo que lo permitas en el siguiente paso.";
+pub const DETALLE_CONTROL: &str =
+    "Si lo permites, podrá mover tu ratón y usar tu teclado mientras dure la conexión. Puedes cortar cuando quieras con el botón rojo o Ctrl+Alt+F12.";
 pub const AVISO_LLAMADAS: &str =
     "Si alguien te llama pidiéndote que aceptes, no lo hagas";
 pub const PERMITIR: &str = "Permitir";
